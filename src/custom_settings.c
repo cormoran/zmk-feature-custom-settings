@@ -298,7 +298,9 @@ static int encode_behavior_value(const struct zmk_custom_setting_behavior_value 
 
 static int decode_behavior_value(const uint8_t *data, size_t size,
                                  struct zmk_custom_setting_behavior_value *behavior) {
-    if (size > BEHAVIOR_VALUE_ENCODED_MAX_SIZE) {
+    if (size != sizeof(zmk_behavior_local_id_t) &&
+        size != offsetof(struct zmk_custom_setting_behavior_storage, param2) &&
+        size != BEHAVIOR_VALUE_ENCODED_MAX_SIZE) {
         return -EMSGSIZE;
     }
 
@@ -579,23 +581,33 @@ const char *zmk_custom_setting_public_key(const struct zmk_custom_setting *setti
     return zmk_custom_setting_is_array(setting) ? setting->array_key : setting->key;
 }
 
-/* Validate a BEHAVIOR value's behaviorId/param1/param2 against the target
- * behavior's real ZMK parameter metadata (CONFIG_ZMK_BEHAVIOR_METADATA),
- * mirroring how validate_behavior_id_constraint below resolves a behavior
- * local id, but additionally checking param1/param2 through
- * zmk_behavior_validate_binding instead of accepting any uint32_t. */
-static int validate_behavior_value(const struct zmk_custom_setting_behavior_value *behavior) {
-    if (behavior->behavior_id >= UINT16_MAX) {
+/* The settings-backed behavior table is populated in the same load pass
+ * and completed at commit. A stored ID may not resolve yet. Only defer
+ * lookup and binding metadata checks, never structural or range checks. */
+enum validation_source { RUNTIME_WRITE, STORED_RECORD };
+
+/* BEHAVIOR_ID constraints only require a known ID. A full BEHAVIOR
+ * additionally has parameters to check against ZMK's binding metadata. */
+static int validate_behavior(uint32_t id, const struct zmk_custom_setting_behavior_value *behavior,
+                             enum validation_source source) {
+    if (id >= UINT16_MAX) {
         return -ERANGE;
     }
 
+    if (source == STORED_RECORD && IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCAL_ID_TYPE_SETTINGS_TABLE)) {
+        return 0;
+    }
+
 #if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCAL_IDS)
-    const char *behavior_dev_name = zmk_behavior_find_behavior_name_from_local_id(
-        (zmk_behavior_local_id_t)behavior->behavior_id);
+    const char *behavior_dev_name =
+        zmk_behavior_find_behavior_name_from_local_id((zmk_behavior_local_id_t)id);
     if (!behavior_dev_name) {
         return -EINVAL;
     }
 
+    if (!behavior) {
+        return 0;
+    }
     struct zmk_behavior_binding binding = {
         .behavior_dev = behavior_dev_name,
         .param1 = behavior->param1,
@@ -608,7 +620,8 @@ static int validate_behavior_value(const struct zmk_custom_setting_behavior_valu
 }
 
 static int value_type_validate(const struct zmk_custom_setting *setting,
-                               const struct zmk_custom_setting_value *value) {
+                               const struct zmk_custom_setting_value *value,
+                               enum validation_source source) {
     if (setting->value_type != value->type) {
         return -EINVAL;
     }
@@ -622,7 +635,7 @@ static int value_type_validate(const struct zmk_custom_setting *setting,
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL:
         return 0;
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR:
-        return validate_behavior_value(&value->behavior_value);
+        return validate_behavior(value->behavior_value.behavior_id, &value->behavior_value, source);
     default:
         return -EINVAL;
     }
@@ -702,32 +715,24 @@ static int validate_layer_id_constraint(const struct zmk_custom_setting_value *v
     return layer_id >= 0 && layer_id < ZMK_KEYMAP_LAYERS_LEN ? 0 : -ERANGE;
 }
 
-static int validate_behavior_id_constraint(const struct zmk_custom_setting_value *value) {
+static int validate_behavior_id_constraint(const struct zmk_custom_setting_value *value,
+                                           enum validation_source source) {
     int32_t behavior_id;
     int ret = validate_int32_value(value, &behavior_id);
     if (ret < 0) {
         return ret;
     }
-    if (behavior_id < 0 || behavior_id >= UINT16_MAX) {
-        return -ERANGE;
-    }
-
-#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCAL_IDS)
-    return zmk_behavior_find_behavior_name_from_local_id((zmk_behavior_local_id_t)behavior_id)
-               ? 0
-               : -EINVAL;
-#else
-    return -ENOTSUP;
-#endif
+    return validate_behavior(behavior_id, NULL, source);
 }
 
-int zmk_custom_setting_validate(const struct zmk_custom_setting *setting,
-                                const struct zmk_custom_setting_value *value) {
+static int validate_value(const struct zmk_custom_setting *setting,
+                          const struct zmk_custom_setting_value *value,
+                          enum validation_source source) {
     if (!setting || !value) {
         return -EINVAL;
     }
 
-    int ret = value_type_validate(setting, value);
+    int ret = value_type_validate(setting, value, source);
     if (ret < 0) {
         return ret;
     }
@@ -751,7 +756,7 @@ int zmk_custom_setting_validate(const struct zmk_custom_setting *setting,
             }
             break;
         case ZMK_CUSTOM_SETTING_CONSTRAINT_BEHAVIOR_ID:
-            ret = validate_behavior_id_constraint(value);
+            ret = validate_behavior_id_constraint(value, source);
             if (ret < 0) {
                 return ret;
             }
@@ -781,6 +786,11 @@ int zmk_custom_setting_validate(const struct zmk_custom_setting *setting,
     }
 
     return 0;
+}
+
+int zmk_custom_setting_validate(const struct zmk_custom_setting *setting,
+                                const struct zmk_custom_setting_value *value) {
+    return validate_value(setting, value, RUNTIME_WRITE);
 }
 
 int zmk_custom_setting_set_default(const struct zmk_custom_setting *setting,
@@ -1975,7 +1985,7 @@ static int value_from_storage(const struct zmk_custom_setting *setting, const vo
         return -EINVAL;
     }
 
-    int ret = zmk_custom_setting_validate(setting, &value);
+    int ret = validate_value(setting, &value, STORED_RECORD);
     if (ret < 0) {
         return ret;
     }

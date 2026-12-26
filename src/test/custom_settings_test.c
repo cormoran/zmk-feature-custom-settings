@@ -2068,6 +2068,39 @@ static int test_record_settings(void) {
 }
 
 #if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCAL_IDS)
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCAL_ID_TYPE_SETTINGS_TABLE)
+/* Replay the old packed format before ZMK has assigned local IDs. Use
+ * literal bytes so a coordinated encoder/decoder change cannot hide a break. */
+static int test_behavior_before_commit(void) {
+    const struct zmk_custom_setting *binding = zmk_custom_setting_find("test", "behavior_value");
+    const struct zmk_custom_setting *id = zmk_custom_setting_find("test", "behavior_id");
+    const uint8_t record[] = {4, 0, 4, 0, 7, 0};
+    const int32_t stored_id = 4;
+    struct zmk_custom_setting_behavior_value expected = {.behavior_id = 4, .param1 = 0x70004};
+    if (!binding || !id || zmk_behavior_find_behavior_name_from_local_id(stored_id)) {
+        return -EINVAL;
+    }
+    if (settings_save_one("custom_settings/test/behavior_value", record, sizeof(record)) ||
+        settings_save_one("custom_settings/test/behavior_id", &stored_id, sizeof(stored_id)) ||
+        settings_load_subtree("custom_settings") || expect_behavior_value(binding, expected) ||
+        expect_int_value(id, stored_id)) {
+        return -EINVAL;
+    }
+
+    if (zmk_custom_setting_set_behavior(binding, expected, ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY) !=
+            -EINVAL ||
+        zmk_custom_setting_write(id, &ZMK_CUSTOM_SETTING_VALUE_INT32(stored_id),
+                                 ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY) != -EINVAL) {
+        return -EINVAL;
+    }
+    if (zmk_custom_setting_reset(binding) || zmk_custom_setting_reset(id)) {
+        return -EINVAL;
+    }
+    LOG_INF("PASS: custom_settings_restore_before_behavior_commit");
+    return 0;
+}
+#endif
+
 static int test_behavior_value_type(void) {
     const struct zmk_custom_setting *setting = zmk_custom_setting_find("test", "behavior_value");
     if (!setting) {
@@ -2601,18 +2634,19 @@ static int test_large_value_pool(void) {
         return ret;
     }
 
-    char string_readback[TEST_POOLED_STRING_MAX_SIZE];
+    /* read_into copies only payload bytes. Check the terminator in the pool. */
+    char string_readback[5];
     out_size = 0;
     ret = zmk_custom_setting_read_into(&test_pooled_c, string_readback, sizeof(string_readback),
                                        &out_size, NULL);
     if (ret < 0 || out_size != 5 || memcmp(string_readback, "hello", 5) != 0 ||
-        string_readback[5] != '\0') {
+        !test_pooled_c.state->blob.data || test_pooled_c.state->blob.data[5] != '\0') {
         LOG_ERR("Pool STRING member C corrupted across compaction: ret=%d size=%u", ret,
                 (unsigned)out_size);
         return -EINVAL;
     }
 
-    LOG_INF("PASS: custom_settings_pool_string_member value=%s", string_readback);
+    LOG_INF("PASS: custom_settings_pool_string_member value=hello");
 
     /* Leave a clean slate (every pooled test member released) for anything
      * that runs after this test. */
@@ -2833,6 +2867,13 @@ static int custom_settings_test_init(void) {
     if (ret < 0) {
         return ret;
     }
+
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCAL_ID_TYPE_SETTINGS_TABLE)
+    ret = test_behavior_before_commit();
+    if (ret < 0) {
+        return ret;
+    }
+#endif
 
     ret = test_constraint_validation();
     if (ret < 0) {
