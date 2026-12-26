@@ -54,9 +54,17 @@ void array_store_locked(const struct zmk_custom_setting *array, uint32_t index,
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR:
         memcpy(slot, &value->behavior_value, sizeof(value->behavior_value));
         break;
-    default:
-        memcpy(slot, value, sizeof(*value));
+    case ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING:
+        memcpy(slot, value->string_value, CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE);
         break;
+    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES: {
+        zmk_custom_setting_array_length_t len = MIN(value->size, sizeof(value->bytes_value));
+        memcpy(slot, &len, sizeof(len));
+        memcpy(slot + sizeof(len), value->bytes_value, len);
+        break;
+    }
+    default:
+        __ASSERT_NO_MSG(false);
     }
 }
 
@@ -74,10 +82,19 @@ void array_load_locked(const struct zmk_custom_setting *view,
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR:
         memcpy(&value->behavior_value, slot, sizeof(value->behavior_value));
         break;
-    default:
-        memcpy(value, slot, sizeof(*value));
+    case ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING:
+        memcpy(value->string_value, slot, CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE);
         normalize_string(value);
         break;
+    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES: {
+        zmk_custom_setting_array_length_t len;
+        memcpy(&len, slot, sizeof(len));
+        value->size = len;
+        memcpy(value->bytes_value, slot + sizeof(len), len);
+        break;
+    }
+    default:
+        __ASSERT_NO_MSG(false);
     }
 }
 

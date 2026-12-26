@@ -1226,6 +1226,14 @@ ZMK_CUSTOM_SETTING_ARRAY_DEFINE(test_binary, "test", "binary", ZMK_CUSTOM_SETTIN
                                 ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
                                 ZMK_CUSTOM_SETTING_NO_CONSTRAINT);
 
+BUILD_ASSERT(sizeof(test_text_values) == CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE);
+BUILD_ASSERT(sizeof(test_binary_values) ==
+             CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE + sizeof(zmk_custom_setting_array_length_t));
+BUILD_ASSERT(sizeof(test_macro_keyspace_ordinals) == 3 * sizeof("macro/#2"));
+BUILD_ASSERT(ZMK_CUSTOM_SETTING_ORDINAL_SIZE("n/", 10) == sizeof("n/#9"));
+BUILD_ASSERT(ZMK_CUSTOM_SETTING_ORDINAL_SIZE("n/", 10 + 1) == sizeof("n/#10"));
+BUILD_ASSERT(ZMK_CUSTOM_SETTING_ORDINAL_SIZE("n/", 101) == sizeof("n/#100"));
+
 #define TEST_CHECK(condition)                                                                      \
     do {                                                                                           \
         if (!(condition)) {                                                                        \
@@ -1271,6 +1279,23 @@ static int test_array_slot_types(void) {
     TEST_CHECK(zmk_custom_setting_read_array_by_key("test", "binary", 0, &out) == 0);
     TEST_CHECK(out.size == 3);
     TEST_CHECK(memcmp(out.bytes_value, (uint8_t[]){1, 0, 2}, 3) == 0);
+    /* No space for a terminator in a full slot. The public value still
+     * needs one, and the previous length must not survive a shorter write. */
+    struct zmk_custom_setting_value full = {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING,
+                                            .size = CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE};
+    memset(full.string_value, 'x', full.size);
+    TEST_CHECK(zmk_custom_setting_write_array_by_key("test", "text", 0, &full, memory) == 0);
+    TEST_CHECK(zmk_custom_setting_read_array_by_key("test", "text", 0, &out) == 0);
+    TEST_CHECK(out.size == full.size && strcmp(out.string_value, full.string_value) == 0);
+    full.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES;
+    full.bytes_value[0] = 0;
+    TEST_CHECK(zmk_custom_setting_write_array_by_key("test", "binary", 0, &full, memory) == 0);
+    TEST_CHECK(zmk_custom_setting_read_array_by_key("test", "binary", 0, &out) == 0);
+    TEST_CHECK(out.size == full.size && !memcmp(out.bytes_value, full.bytes_value, full.size));
+    full.size = 0;
+    TEST_CHECK(zmk_custom_setting_write_array_by_key("test", "binary", 0, &full, memory) == 0);
+    TEST_CHECK(zmk_custom_setting_read_array_by_key("test", "binary", 0, &out) == 0);
+    TEST_CHECK(out.size == 0);
     TEST_CHECK(zmk_custom_setting_reset(&test_flags) == 0);
     TEST_CHECK(zmk_custom_setting_reset(&test_text) == 0);
     TEST_CHECK(zmk_custom_setting_reset(&test_binary) == 0);
@@ -1842,6 +1867,8 @@ static int test_keyspace_lifecycle(void) {
         LOG_ERR("Failed to create macro/one: %d", ret);
         return ret < 0 ? ret : -EINVAL;
     }
+    const char *first_ordinal = created->key;
+    TEST_CHECK(strcmp(first_ordinal, "macro/#0") == 0);
     ret = zmk_custom_setting_keyspace_create(&test_macro_keyspace, "macro/two",
                                              &ZMK_CUSTOM_SETTING_VALUE_INT32(2),
                                              ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST, &created);
@@ -1849,6 +1876,8 @@ static int test_keyspace_lifecycle(void) {
         LOG_ERR("Failed to create macro/two: %d", ret);
         return ret;
     }
+    TEST_CHECK(strcmp(first_ordinal, "macro/#0") == 0);
+    TEST_CHECK(strcmp(created->key, "macro/#1") == 0);
     ret = zmk_custom_setting_keyspace_create(&test_macro_keyspace, "macro/three",
                                              &ZMK_CUSTOM_SETTING_VALUE_INT32(3),
                                              ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY, &created);

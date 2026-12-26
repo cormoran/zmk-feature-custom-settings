@@ -679,14 +679,22 @@ ZMK_EVENT_DECLARE(zmk_custom_settings_initialized);
  * single contiguous backing buffer for all elements.
  */
 
-/* Fixed-width elements share their type with the descriptor. Variable-length
- * elements retain the full carrier, including the length and string terminator. */
+/* Array slots share the descriptor's type. Strings use the full capacity
+ * without a trailing NUL. Binary data needs a length for embedded zeros. */
+#if CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE <= UINT8_MAX
+typedef uint8_t zmk_custom_setting_array_length_t;
+#else
+typedef size_t zmk_custom_setting_array_length_t;
+#endif
+
 #define ZMK_CUSTOM_SETTING_ARRAY_SLOT_SIZE(type)                                                   \
     ((type) == ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL    ? sizeof(bool)                                \
      : (type) == ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32 ? sizeof(int32_t)                             \
      : (type) == ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR                                            \
          ? sizeof(struct zmk_custom_setting_behavior_value)                                        \
-         : sizeof(struct zmk_custom_setting_value))
+     : (type) == ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING                                              \
+         ? CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE                                               \
+         : CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE + sizeof(zmk_custom_setting_array_length_t))
 
 /* Register an array setting: one descriptor owning a single contiguous
  * backing buffer for up to _max_count elements. _defaults must be a pointer
@@ -1169,23 +1177,13 @@ int zmk_custom_setting_record_get(const struct zmk_custom_setting *setting,
 
 struct zmk_custom_setting_keyspace;
 
-/* Bound for a slot's ordinal storage-name buffer ("<key_prefix>#<index>" +
- * NUL); generous relative to the key_prefix lengths any keyspace is likely
- * to use plus room for CONFIG_ZMK_CUSTOM_SETTINGS_KEY_MAX_LEN worth of
- * digits/prefix and then some - see ZMK_CUSTOM_SETTING_KEYSPACE_DEFINE's
- * BUILD_ASSERT that ties a keyspace's own max_key_len to this same config. */
-#define ZMK_CUSTOM_SETTINGS_KEYSPACE_ORDINAL_NAME_SIZE (CONFIG_ZMK_CUSTOM_SETTINGS_KEY_MAX_LEN + 16)
+/* Reserve only the prefix (including NUL), '#', and enough digits for
+ * the largest index. The fallback covers every uint32_t index. */
+#define ZMK_CUSTOM_SETTING_ORDINAL_SIZE(prefix, count)                                             \
+    (sizeof(prefix) + 1 + ((count) <= 10 ? 1 : (count) <= 100 ? 2 : (count) <= 1000 ? 3 : 10))
 
 struct zmk_custom_setting_keyspace_slot {
     bool in_use;
-    /* This slot's stable storage identity, "<key_prefix>#<index>" - see the
-     * keyspace design comment above. Generated once when the slot is
-     * (re)bound (zmk_custom_setting_keyspace_create or the settings-load
-     * bind path) and pointed to by `setting.key` for the descriptor's
-     * lifetime; the *content* is only ever this slot's own fixed ordinal
-     * index formatted with this keyspace's key_prefix, so it never actually
-     * changes after the first bind in practice. */
-    char ordinal_name[ZMK_CUSTOM_SETTINGS_KEYSPACE_ORDINAL_NAME_SIZE];
     /* A slot descriptor is a runtime-built RAM instance of the (normally
      * const/flash) struct zmk_custom_setting, so it embeds its own state
      * block right here; keyspace_bind_slot_locked points setting.state at it. */
@@ -1236,6 +1234,9 @@ struct zmk_custom_setting_keyspace {
     zmk_custom_setting_rpc_bytes_converter_t rpc_deserializer;
 
     struct zmk_custom_setting_keyspace_slot *slots;
+    /* The descriptor's key pointer stays valid even when the pool moves. */
+    char *ordinal_names;
+    size_t ordinal_stride;
     /* Every slot's `[user_key\0][payload]` blob is pool-backed
      * unconditionally - unlike a plain setting, a keyspace slot's stored value
      * is never small enough to skip pooling, since it always carries the key
@@ -1418,6 +1419,8 @@ zmk_custom_setting_keyspace_of(const struct zmk_custom_setting *setting) {
                  "Keyspace pool_size must fit at least one full-size entry (max_key_len + "        \
                  "max_size)");                                                                     \
     static const struct zmk_custom_setting_constraint _name##_constraints[] = {__VA_ARGS__};       \
+    static char _name##_ordinals[(_max_entries) *                                                  \
+                                 ZMK_CUSTOM_SETTING_ORDINAL_SIZE(_key_prefix, _max_entries)];      \
     static struct zmk_custom_setting_keyspace_slot _name##_slots[_max_entries];                    \
     /* Every entry's [key\0][payload] blob is pool-backed unconditionally -                        \
      * see the .large_pool field comment on struct                                                 \
@@ -1439,6 +1442,8 @@ zmk_custom_setting_keyspace_of(const struct zmk_custom_setting *setting) {
         .constraints_count = ARRAY_SIZE(_name##_constraints),                                      \
         .rpc_serializer = _rpc_serializer,                                                         \
         .rpc_deserializer = _rpc_deserializer,                                                     \
+        .ordinal_names = _name##_ordinals,                                                         \
+        .ordinal_stride = ZMK_CUSTOM_SETTING_ORDINAL_SIZE(_key_prefix, _max_entries),              \
         .slots = _name##_slots,                                                                    \
         .large_pool = &_name##_pool,                                                               \
     }

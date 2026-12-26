@@ -865,7 +865,16 @@ Each array reserves one slot per element up to its configured maximum.
 On ARM32, a BOOL slot takes 1 byte, INT32 takes 4 and BEHAVIOR takes 12.
 A 56-element BEHAVIOR array uses 672 bytes for values, down from 4,256
 at the default 64-byte value limit. The two bookkeeping flags per slot
-are unchanged. BYTES and STRING arrays retain their full value buffers.
+are unchanged. At the same limit a STRING slot reserves 64 bytes and
+a BYTES slot reserves 65, including its length. Both still accept 64 bytes.
+The public API restores the terminating NUL when reading a string.
+
+A keyspace reserves a descriptor and state per slot, even when empty.
+The storage name for each slot is sized from the prefix and maximum index.
+For example, eight slots with prefix `macro/` reserve 9 bytes per name
+(`macro/#0` through `macro/#7`, including NUL). User keys and values are
+stored separately in the shared pool. Use `zmk_custom_setting_public_key()`
+for the user key and `setting->key` for the stable storage name.
 
 
 A setting's registration descriptor (identity, type, permissions,
