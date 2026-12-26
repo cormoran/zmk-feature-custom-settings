@@ -2886,6 +2886,9 @@ static bool custom_settings_rpc_handle_request(const zmk_custom_CallRequest *raw
                                                pb_callback_t *encode_response) {
     cormoran_zmk_custom_settings_Response *resp = ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER_ALLOCATE(
         cormoran_custom_settings, encode_response);
+    if (!resp) {
+        return false;
+    }
 
     cormoran_zmk_custom_settings_Request req;
     if (!decode_custom_settings_request(raw_request->payload.bytes, raw_request->payload.size,
