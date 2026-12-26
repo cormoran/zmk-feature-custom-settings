@@ -137,7 +137,8 @@ struct zmk_custom_setting *keyspace_bind_slot_locked(struct zmk_custom_setting_k
                                                      uint32_t index) {
     struct zmk_custom_setting_keyspace_slot *slot = &keyspace->slots[index];
 
-    snprintf(slot->ordinal_name, sizeof(slot->ordinal_name), "%s#%u", keyspace->key_prefix, index);
+    char *name = keyspace->ordinal_names + index * keyspace->ordinal_stride;
+    snprintf(name, keyspace->ordinal_stride, "%s#%u", keyspace->key_prefix, index);
 
     /* Reset the slot's embedded state block first: a freshly bound slot
      * starts with an empty blob (data == NULL - its region is carved from the
@@ -146,7 +147,7 @@ struct zmk_custom_setting *keyspace_bind_slot_locked(struct zmk_custom_setting_k
     slot->state = (struct zmk_custom_setting_state){.temp_slot = -1};
     slot->setting = (struct zmk_custom_setting){
         .custom_subsystem_id = keyspace->custom_subsystem_id,
-        .key = slot->ordinal_name,
+        .key = name,
         .array_key = NULL,
         .array_index = ZMK_CUSTOM_SETTING_ARRAY_NONE,
         .value_type = ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES,

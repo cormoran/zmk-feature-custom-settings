@@ -34,6 +34,19 @@ jobs:
       - uses: ./.github/actions/west-init
       - name: Test
         run: python3 -m unittest -v
+      - name: Check out PR base for RAM comparison
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: ram-base
+          persist-credentials: false
+      - name: Build the base module with the same dependencies
+        if: github.event_name == 'pull_request'
+        working-directory: ram-base
+        run: west zmk-build tests/zmk-config -m . --extra-module-auto-discovery zmk-config -d ./build -q
+      - name: Report firmware RAM
+        run: python3 .github/ram_report.py >> "$GITHUB_STEP_SUMMARY"
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
