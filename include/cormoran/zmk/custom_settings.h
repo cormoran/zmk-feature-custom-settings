@@ -172,11 +172,12 @@ struct zmk_custom_setting_constraint {
  * referenced by `array_state` from both the array's single registered
  * descriptor and any short-lived "index view" struct zmk_custom_setting
  * instances that zmk_custom_setting_find_array_element hands out (see
- * array_view_pool in custom_settings.c). All access happens under
+ * array_view_pool in custom_settings_array.c). All access happens under
  * custom_settings_lock.
  */
 struct zmk_custom_setting_array_state {
-    struct zmk_custom_setting_value *values;
+    /* Private contiguous slots. Use the element API to read or write one. */
+    uint8_t *values;
     /* True if `values[i]`/`dirty[i]`/`has_persistent[i]` has ever been
      * written to (memory or persisted) since the last reset - lets save/
      * discard/reset operate in O(active count) without walking a registry. */
@@ -206,7 +207,7 @@ struct zmk_custom_setting_state {
      * struct zmk_custom_setting does not represent one element. An array
      * index view still uses the TEMPORARY_ACTIVE bit (temp overrides live
      * on the view, keyed by (array_state, array_index) - see
-     * array_view_pool in custom_settings.c). */
+     * array_view_pool in custom_settings_array.c). */
     uint8_t flags;
     /* Index into the shared temporary-override pool (see custom_settings.c),
      * or -1 when the TEMPORARY_ACTIVE flag is clear. Avoids a full-size
@@ -269,7 +270,7 @@ struct zmk_custom_setting_state {
  * type as plain mutable RAM instances (their identity fields are only known
  * at runtime): keyspace slot descriptors (struct
  * zmk_custom_setting_keyspace_slot.setting) and array index views
- * (array_view_pool in custom_settings.c). Both embed their state block next
+ * (array_view_pool in custom_settings_array.c). Both embed their state block next
  * to the descriptor instead of pointing at a macro-emitted one.
  */
 struct zmk_custom_setting {
@@ -679,6 +680,15 @@ ZMK_EVENT_DECLARE(zmk_custom_settings_initialized);
  * single contiguous backing buffer for all elements.
  */
 
+/* Fixed-width elements share their type with the descriptor. Variable-length
+ * elements retain the full carrier, including the length and string terminator. */
+#define ZMK_CUSTOM_SETTING_ARRAY_SLOT_SIZE(type)                                                   \
+    ((type) == ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL    ? sizeof(bool)                                \
+     : (type) == ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32 ? sizeof(int32_t)                             \
+     : (type) == ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR                                            \
+         ? sizeof(struct zmk_custom_setting_behavior_value)                                        \
+         : sizeof(struct zmk_custom_setting_value))
+
 /* Register an array setting: one descriptor owning a single contiguous
  * backing buffer for up to _max_count elements. _defaults must be a pointer
  * to a separately-declared `static const struct zmk_custom_setting_value[]`
@@ -728,7 +738,7 @@ ZMK_EVENT_DECLARE(zmk_custom_settings_initialized);
     BUILD_ASSERT((_default_size) <= (_max_count),                                                  \
                  "Custom setting array default size must not exceed max count");                   \
     static const struct zmk_custom_setting_constraint _name##_constraints[] = {__VA_ARGS__};       \
-    static struct zmk_custom_setting_value _name##_values[_max_count];                             \
+    static uint8_t _name##_values[(_max_count) * ZMK_CUSTOM_SETTING_ARRAY_SLOT_SIZE(_value_type)]; \
     static bool _name##_dirty[_max_count];                                                         \
     static bool _name##_has_persistent[_max_count];                                                \
     static struct zmk_custom_setting_array_state _name##_array_state = {                           \

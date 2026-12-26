@@ -74,6 +74,14 @@ int write_large_locked(const struct zmk_custom_setting *setting, const void *dat
  * ---------------------------------------------------------------------
  */
 
+/* Array slots and the shared memory-value scratch require custom_settings_lock. */
+void array_store_locked(const struct zmk_custom_setting *array, uint32_t index,
+                        const struct zmk_custom_setting_value *value);
+void array_load_locked(const struct zmk_custom_setting *view,
+                       struct zmk_custom_setting_value *value);
+const struct zmk_custom_setting_value *
+memory_value_locked(const struct zmk_custom_setting *setting);
+
 /* Acquire the shared "index view" for one (array descriptor, index) pair -
  * see the struct zmk_custom_setting_array_view_slot doc in
  * custom_settings_array.c. Caller holds custom_settings_lock. */
@@ -270,6 +278,8 @@ int blob_store_set_raw(const struct zmk_custom_setting *setting, const void *dat
 /* Bounded strnlen, used throughout the module wherever a raw string field
  * (never guaranteed NUL-terminated within its buffer) needs a safe length. */
 size_t bounded_strlen(const char *str, size_t max_len);
+
+void normalize_string(struct zmk_custom_setting_value *value);
 
 /* Copy `src` into `dest`, re-deriving STRING's `size` from its NUL terminator
  * (see the definition for why: `size` is not always trustworthy on the

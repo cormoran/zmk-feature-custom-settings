@@ -31,7 +31,8 @@ if(CONFIG_ZMK_CUSTOM_SETTINGS)
     endif()
 
     if(CONFIG_ZMK_CUSTOM_SETTINGS_PROTOBUF)
-        target_sources(app PRIVATE src/studio/custom_settings_handler.c)
+        target_sources(app PRIVATE src/studio/custom_settings_handler.c
+                                   src/studio/custom_settings_metadata.c)
 
         list(APPEND CMAKE_MODULE_PATH ${ZEPHYR_BASE}/modules/nanopb)
         include(nanopb)

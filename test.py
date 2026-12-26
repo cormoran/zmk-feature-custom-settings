@@ -38,7 +38,7 @@ class WestCommandsTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.BUILD_DIR = THIS_DIR / "build" / "unittest"
+        cls.BUILD_DIR = THIS_DIR / "build"
 
     @unittest.skipUnless(
         platform.system() == "Linux", "zmk-test is only supported on Linux"

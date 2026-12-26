@@ -34,6 +34,63 @@
 
 #include "custom_settings_internal.h"
 
+/* Slots are byte-addressed. memcpy permits unaligned storage and keeps the
+ * public carrier and the packed flash format independent of the RAM layout. */
+static uint8_t *array_slot(const struct zmk_custom_setting *array, uint32_t index) {
+    return array->array_state->values +
+           index * ZMK_CUSTOM_SETTING_ARRAY_SLOT_SIZE(array->value_type);
+}
+
+void array_store_locked(const struct zmk_custom_setting *array, uint32_t index,
+                        const struct zmk_custom_setting_value *value) {
+    uint8_t *slot = array_slot(array, index);
+    switch (array->value_type) {
+    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL:
+        memcpy(slot, &value->bool_value, sizeof(value->bool_value));
+        break;
+    case ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32:
+        memcpy(slot, &value->int32_value, sizeof(value->int32_value));
+        break;
+    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR:
+        memcpy(slot, &value->behavior_value, sizeof(value->behavior_value));
+        break;
+    default:
+        memcpy(slot, value, sizeof(*value));
+        break;
+    }
+}
+
+void array_load_locked(const struct zmk_custom_setting *view,
+                       struct zmk_custom_setting_value *value) {
+    const uint8_t *slot = array_slot(view, view->array_index);
+    *value = (struct zmk_custom_setting_value){.type = view->value_type};
+    switch (view->value_type) {
+    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL:
+        memcpy(&value->bool_value, slot, sizeof(value->bool_value));
+        break;
+    case ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32:
+        memcpy(&value->int32_value, slot, sizeof(value->int32_value));
+        break;
+    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR:
+        memcpy(&value->behavior_value, slot, sizeof(value->behavior_value));
+        break;
+    default:
+        memcpy(value, slot, sizeof(*value));
+        normalize_string(value);
+        break;
+    }
+}
+
+static void move_slots(const struct zmk_custom_setting *array, uint32_t to, uint32_t from,
+                       uint32_t count) {
+    struct zmk_custom_setting_array_state *state = array->array_state;
+    memmove(array_slot(array, to), array_slot(array, from),
+            count * ZMK_CUSTOM_SETTING_ARRAY_SLOT_SIZE(array->value_type));
+    memmove(&state->dirty[to], &state->dirty[from], count * sizeof(state->dirty[0]));
+    memmove(&state->has_persistent[to], &state->has_persistent[from],
+            count * sizeof(state->has_persistent[0]));
+}
+
 /*
  * Array element "index views": zmk_custom_setting_find_array_element hands
  * out a struct zmk_custom_setting * for one (array descriptor, index) pair
@@ -296,7 +353,7 @@ int save_array_locked(const struct zmk_custom_setting *array_descriptor) {
 
         const void *data;
         size_t len;
-        ret = value_to_storage(&array_state->values[index], &data, &len);
+        ret = value_to_storage(memory_value_locked(view), &data, &len);
         if (ret < 0) {
             return ret;
         }
@@ -494,16 +551,11 @@ int zmk_custom_setting_array_insert_at(const struct zmk_custom_setting *const_se
      * treat elements that fall out of the valid range on resize. */
     uint32_t move_count = array_size - index;
     if (move_count > 0) {
-        memmove(&array_state->values[index + 1], &array_state->values[index],
-                move_count * sizeof(array_state->values[0]));
-        memmove(&array_state->dirty[index + 1], &array_state->dirty[index],
-                move_count * sizeof(array_state->dirty[0]));
-        memmove(&array_state->has_persistent[index + 1], &array_state->has_persistent[index],
-                move_count * sizeof(array_state->has_persistent[0]));
+        move_slots(setting, index + 1, index, move_count);
         clear_temporary_past_size_locked(array_state, index);
     }
 
-    copy_value(&array_state->values[index], value);
+    array_store_locked(setting, index, value);
     array_state->dirty[index] = true;
     array_state->has_persistent[index] = false;
     array_state->size = array_size + 1;
@@ -564,12 +616,7 @@ int zmk_custom_setting_array_remove_at(const struct zmk_custom_setting *const_se
      * contiguous buffer instead of requiring N individual element writes. */
     uint32_t move_count = array_size - index - 1;
     if (move_count > 0) {
-        memmove(&array_state->values[index], &array_state->values[index + 1],
-                move_count * sizeof(array_state->values[0]));
-        memmove(&array_state->dirty[index], &array_state->dirty[index + 1],
-                move_count * sizeof(array_state->dirty[0]));
-        memmove(&array_state->has_persistent[index], &array_state->has_persistent[index + 1],
-                move_count * sizeof(array_state->has_persistent[0]));
+        move_slots(setting, index, index + 1, move_count);
         clear_temporary_past_size_locked(array_state, array_size - 1);
     }
 
@@ -626,10 +673,10 @@ int discard_array_element_locked(struct zmk_custom_setting *view) {
             ret = settings_load_subtree(name);
         }
         if (ret < 0) {
-            copy_value(&array_state->values[index], &array_state->defaults[index]);
+            array_store_locked(view, index, &array_state->defaults[index]);
         }
     } else {
-        copy_value(&array_state->values[index], &array_state->defaults[index]);
+        array_store_locked(view, index, &array_state->defaults[index]);
     }
     array_state->dirty[index] = false;
     clear_temporary_locked(view);
@@ -659,7 +706,7 @@ int reset_array_element_locked(struct zmk_custom_setting *view) {
         return ret;
     }
 
-    copy_value(&array_state->values[index], &array_state->defaults[index]);
+    array_store_locked(view, index, &array_state->defaults[index]);
     array_state->has_persistent[index] = false;
     array_state->dirty[index] = false;
     clear_temporary_locked(view);

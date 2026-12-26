@@ -20,6 +20,7 @@
 #include <cormoran/zmk/custom_settings/custom_settings.pb.h>
 #include <cormoran/zmk/custom_settings/custom_settings_relay.pb.h>
 #include <zmk/workqueue.h>
+#include "custom_settings_metadata.h"
 #if IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_STUDIO_RPC) && IS_ENABLED(CONFIG_ZMK_STUDIO_RPC)
 #include <zmk/studio/core.h>
 #include <zmk/studio/custom.h>
@@ -55,6 +56,10 @@ ZMK_RPC_CUSTOM_SUBSYSTEM(cormoran_custom_settings, &custom_settings_meta,
 ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER(cormoran_custom_settings,
                                          cormoran_zmk_custom_settings_Response);
 #endif
+
+/* Keep the generated messages small even in builds without array support. */
+BUILD_ASSERT(sizeof(cormoran_zmk_custom_settings_Response) <= 512);
+BUILD_ASSERT(sizeof(cormoran_zmk_custom_settings_RelayNotification) <= 512);
 
 static bool studio_is_unlocked(void) {
 #if ZMK_CUSTOM_SETTINGS_LOCAL_STUDIO_RPC
@@ -250,16 +255,6 @@ static void set_status(cormoran_zmk_custom_settings_Response *resp, uint32_t aff
     resp->response_type.status = status;
 }
 
-static cormoran_zmk_custom_settings_SettingConfidentiality
-proto_confidentiality(enum zmk_custom_setting_confidentiality confidentiality) {
-    return (cormoran_zmk_custom_settings_SettingConfidentiality)confidentiality;
-}
-
-static cormoran_zmk_custom_settings_SettingPermission
-proto_permission(enum zmk_custom_setting_permission permission) {
-    return (cormoran_zmk_custom_settings_SettingPermission)permission;
-}
-
 static cormoran_zmk_custom_settings_SettingNotificationKind
 proto_notification_kind(enum zmk_custom_setting_changed_kind kind) {
     switch (kind) {
@@ -372,6 +367,46 @@ static bool request_arm_wire_precallback(pb_istream_t *stream, const pb_field_t 
     return true;
 }
 
+#if ZMK_CUSTOM_SETTINGS_LOCAL_STUDIO_RPC &&                                                        \
+    (IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_TEST) ||                                                \
+     (IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_SPLIT_RPC_RELAY) &&                                    \
+      IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)))
+/* A central forwards constraints unchanged, including fields introduced by
+ * newer peripherals. Keep length-prefixed submessages in one frame of scratch.
+ * notification_buffer_lock spans decode and all synchronous encode passes. */
+#if IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_SPLIT_RPC_RELAY)
+static uint8_t relayed_constraints[ZMK_CUSTOM_SETTINGS_RELAY_PAYLOAD_MAX_SIZE];
+#else
+static uint8_t relayed_constraints[UINT8_MAX]; /* native Studio relay test */
+#endif
+static size_t relayed_constraints_size;
+
+static bool capture_constraint(pb_istream_t *stream, const pb_field_t *field, void **arg) {
+    const size_t len = stream->bytes_left;
+    if (len >= sizeof(relayed_constraints) - relayed_constraints_size) {
+        return false;
+    }
+    relayed_constraints[relayed_constraints_size++] = len;
+    if (!pb_read(stream, relayed_constraints + relayed_constraints_size, len)) {
+        return false;
+    }
+    relayed_constraints_size += len;
+    return true;
+}
+
+static bool forward_constraints(pb_ostream_t *stream, const pb_field_t *field, void *const *arg) {
+    size_t offset = 0;
+    while (offset < relayed_constraints_size) {
+        size_t len = relayed_constraints[offset++];
+        if (!pb_encode_tag_for_field(stream, field) ||
+            !pb_encode_string(stream, relayed_constraints + offset, len)) {
+            return false;
+        }
+        offset += len;
+    }
+    return true;
+}
+
 /* A relayed Setting.default_value BYTES/STRING payload needs its own decode
  * scratch, distinct from the value scratch, since a single Setting can carry
  * both a BYTES/STRING value and a BYTES/STRING default at once. A default always
@@ -384,13 +419,15 @@ static struct bounded_decode_scratch relay_notification_default_decode_scratch =
 
 /* Same for Notification.notification_type's setting arm (a relayed
  * peripheral notification decoded on the central, see
- * relayed_notification_to_public). */
+ * decode_relay_locked). */
 static bool notification_arm_wire_precallback(pb_istream_t *stream, const pb_field_t *field,
                                               void **arg) {
     (void)stream;
     struct bounded_decode_scratch *scratch = *arg;
     if (field->tag == cormoran_zmk_custom_settings_Notification_setting_tag) {
         cormoran_zmk_custom_settings_SettingNotification *notification = field->pData;
+        relayed_constraints_size = 0;
+        notification->setting.meta.constraints.funcs.decode = capture_constraint;
         wire_setting_value_decode(&notification->setting.value, scratch);
         /* The optional default_value carries its own BYTES/STRING payload and
          * needs a separate scratch (both can be present at once). The value
@@ -423,6 +460,32 @@ static void retarget_value_to_encode_scratch(cormoran_zmk_custom_settings_Settin
     value->value_type.bytes_value.funcs.encode = encode_bounded_scratch_value;
     value->value_type.bytes_value.arg = scratch;
 }
+
+/* nanopb uses a union for encode/decode callbacks. A copied decoder
+ * invoked as an encoder can overwrite the value oneof (including INT32). */
+static cormoran_zmk_custom_settings_Setting *
+prepare_republish(cormoran_zmk_custom_settings_Notification *notification,
+                  struct bounded_decode_scratch *value) {
+    notification->cb_notification_type = (pb_callback_t){0};
+    if (notification->which_notification_type !=
+            cormoran_zmk_custom_settings_Notification_setting_tag ||
+        !notification->notification_type.setting.has_setting) {
+        return NULL;
+    }
+    cormoran_zmk_custom_settings_Setting *setting =
+        &notification->notification_type.setting.setting;
+    setting->meta.constraints.funcs.encode = forward_constraints;
+    if (setting->has_value) {
+        retarget_value_to_encode_scratch(&setting->value, value);
+    }
+    if (setting->has_default_value) {
+        retarget_value_to_encode_scratch(&setting->default_value,
+                                         &relay_notification_default_decode_scratch);
+    }
+    return setting;
+}
+
+#endif
 
 /* Streams a live setting's BYTES/STRING scalar payload directly against the
  * effective backing store at pb_encode time (small carrier or a large-store
@@ -623,44 +686,6 @@ static int proto_to_value(const cormoran_zmk_custom_settings_SettingValue *src,
     }
 }
 
-static int value_to_scalar_proto(const struct zmk_custom_setting_value *src,
-                                 cormoran_zmk_custom_settings_SettingScalarValue *dest) {
-    *dest = (cormoran_zmk_custom_settings_SettingScalarValue)
-        cormoran_zmk_custom_settings_SettingScalarValue_init_zero;
-
-    switch (src->type) {
-    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES:
-        dest->which_value_type = cormoran_zmk_custom_settings_SettingScalarValue_bytes_value_tag;
-        dest->value_type.bytes_value.size = src->size;
-        if (src->size > sizeof(dest->value_type.bytes_value.bytes)) {
-            return -EMSGSIZE;
-        }
-        memcpy(dest->value_type.bytes_value.bytes, src->bytes_value, src->size);
-        return 0;
-    case ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32:
-        dest->which_value_type = cormoran_zmk_custom_settings_SettingScalarValue_int32_value_tag;
-        dest->value_type.int32_value = src->int32_value;
-        return 0;
-    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL:
-        dest->which_value_type = cormoran_zmk_custom_settings_SettingScalarValue_bool_value_tag;
-        dest->value_type.bool_value = src->bool_value;
-        return 0;
-    case ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING:
-        dest->which_value_type = cormoran_zmk_custom_settings_SettingScalarValue_string_value_tag;
-        copy_string(dest->value_type.string_value, sizeof(dest->value_type.string_value),
-                    src->string_value);
-        return 0;
-    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR:
-        dest->which_value_type = cormoran_zmk_custom_settings_SettingScalarValue_behavior_value_tag;
-        dest->value_type.behavior_value.behavior_id = src->behavior_value.behavior_id;
-        dest->value_type.behavior_value.param1 = src->behavior_value.param1;
-        dest->value_type.behavior_value.param2 = src->behavior_value.param2;
-        return 0;
-    default:
-        return -EINVAL;
-    }
-}
-
 static int value_to_proto(const struct zmk_custom_setting *setting,
                           const struct zmk_custom_setting_value *src,
                           cormoran_zmk_custom_settings_SettingValue *dest) {
@@ -679,12 +704,12 @@ static int value_to_proto(const struct zmk_custom_setting *setting,
         dest->value_type.array_value.index = setting->array_index;
         dest->value_type.array_value.size = zmk_custom_setting_array_size(setting);
         dest->value_type.array_value.has_value = true;
-        return value_to_scalar_proto(src, &dest->value_type.array_value.value);
+        return custom_settings_scalar_to_proto(src, &dest->value_type.array_value.value);
     }
 
     cormoran_zmk_custom_settings_SettingScalarValue scalar =
         cormoran_zmk_custom_settings_SettingScalarValue_init_zero;
-    ret = value_to_scalar_proto(src, &scalar);
+    ret = custom_settings_scalar_to_proto(src, &scalar);
     if (ret < 0) {
         return ret;
     }
@@ -711,95 +736,6 @@ static int value_to_proto(const struct zmk_custom_setting *setting,
     default:
         return -EINVAL;
     }
-}
-
-static int constraint_to_proto(const struct zmk_custom_setting_constraint *src,
-                               cormoran_zmk_custom_settings_SettingConstraint *dest) {
-    *dest = (cormoran_zmk_custom_settings_SettingConstraint)
-        cormoran_zmk_custom_settings_SettingConstraint_init_zero;
-
-    switch (src->type) {
-    case ZMK_CUSTOM_SETTING_CONSTRAINT_NONE:
-        return -ENOENT;
-    case ZMK_CUSTOM_SETTING_CONSTRAINT_RANGE: {
-        dest->which_constraint_type = cormoran_zmk_custom_settings_SettingConstraint_range_tag;
-        dest->constraint_type.range.has_min = true;
-        dest->constraint_type.range.has_max = true;
-        int ret = value_to_scalar_proto(&src->range.min, &dest->constraint_type.range.min);
-        if (ret < 0) {
-            return ret;
-        }
-        return value_to_scalar_proto(&src->range.max, &dest->constraint_type.range.max);
-    }
-    case ZMK_CUSTOM_SETTING_CONSTRAINT_OPTIONS:
-        dest->which_constraint_type = cormoran_zmk_custom_settings_SettingConstraint_options_tag;
-        dest->constraint_type.options.values_count =
-            MIN(src->options.count, ARRAY_SIZE(dest->constraint_type.options.values));
-        dest->constraint_type.options.labels_count =
-            MIN(src->options.count, ARRAY_SIZE(dest->constraint_type.options.labels));
-        for (size_t i = 0; i < dest->constraint_type.options.values_count; i++) {
-            int ret = value_to_scalar_proto(&src->options.values[i],
-                                            &dest->constraint_type.options.values[i]);
-            if (ret < 0) {
-                return ret;
-            }
-            if (src->options.labels) {
-                copy_string(dest->constraint_type.options.labels[i],
-                            sizeof(dest->constraint_type.options.labels[i]),
-                            src->options.labels[i]);
-            }
-        }
-        return 0;
-    case ZMK_CUSTOM_SETTING_CONSTRAINT_HID_USAGE:
-        dest->which_constraint_type = cormoran_zmk_custom_settings_SettingConstraint_hid_usage_tag;
-        dest->constraint_type.hid_usage.usage_page = src->hid_usage.usage_page;
-        dest->constraint_type.hid_usage.usage_min = src->hid_usage.usage_min;
-        dest->constraint_type.hid_usage.usage_max = src->hid_usage.usage_max;
-        return 0;
-    case ZMK_CUSTOM_SETTING_CONSTRAINT_LAYER_ID:
-        dest->which_constraint_type = cormoran_zmk_custom_settings_SettingConstraint_layer_id_tag;
-        return 0;
-    case ZMK_CUSTOM_SETTING_CONSTRAINT_BEHAVIOR_ID:
-        dest->which_constraint_type =
-            cormoran_zmk_custom_settings_SettingConstraint_behavior_id_tag;
-        return 0;
-    default:
-        return -EINVAL;
-    }
-}
-
-static int setting_meta_to_proto(const struct zmk_custom_setting *setting,
-                                 cormoran_zmk_custom_settings_SettingMeta *dest) {
-    *dest = (cormoran_zmk_custom_settings_SettingMeta)
-        cormoran_zmk_custom_settings_SettingMeta_init_zero;
-
-    dest->confidentiality = proto_confidentiality(setting->confidentiality);
-    dest->read_permission = proto_permission(setting->read_permission);
-    dest->write_permission = proto_permission(setting->write_permission);
-
-    /* A keyspace slot's own constraints are always empty (they describe its
-     * opaque blob, which has none of its own) - present the owning
-     * keyspace's PAYLOAD constraints instead, matching what
-     * zmk_custom_setting_write validates a write against. */
-    const struct zmk_custom_setting_keyspace *keyspace = zmk_custom_setting_keyspace_of(setting);
-    const struct zmk_custom_setting_constraint *constraints =
-        keyspace ? keyspace->constraints : setting->constraints;
-    size_t constraints_count = keyspace ? keyspace->constraints_count : setting->constraints_count;
-
-    for (size_t i = 0;
-         i < constraints_count && dest->constraints_count < ARRAY_SIZE(dest->constraints); i++) {
-        if (constraints[i].type == ZMK_CUSTOM_SETTING_CONSTRAINT_NONE) {
-            continue;
-        }
-
-        int ret = constraint_to_proto(&constraints[i], &dest->constraints[dest->constraints_count]);
-        if (ret < 0) {
-            continue;
-        }
-        dest->constraints_count++;
-    }
-
-    return 0;
 }
 
 /* A keyspace slot's OWN value_type is always BYTES internally (the opaque
@@ -879,14 +815,14 @@ static int setting_default_to_proto(const struct zmk_custom_setting *setting,
 
 static int setting_to_proto(const struct zmk_custom_setting *setting,
                             cormoran_zmk_custom_settings_Setting *dest, bool include_value,
-                            bool include_meta, bool include_default, uint32_t source) {
+                            struct constraint_list *meta, bool include_default, uint32_t source) {
     *dest = (cormoran_zmk_custom_settings_Setting)cormoran_zmk_custom_settings_Setting_init_zero;
 
     int ret;
     LOG_DBG("Custom settings proto start: subsystem=%s key=%s include_value=%d include_meta=%d "
             "include_default=%d source=%u",
             setting->custom_subsystem_id, zmk_custom_setting_public_key(setting), include_value,
-            include_meta, include_default, source);
+            meta != NULL, include_default, source);
 #if ZMK_CUSTOM_SETTINGS_LOCAL_STUDIO_RPC
     uint32_t custom_subsystem_index = 0;
     ret = custom_subsystem_index_for_identifier(setting->custom_subsystem_id,
@@ -906,18 +842,9 @@ static int setting_to_proto(const struct zmk_custom_setting *setting,
             setting->custom_subsystem_id, zmk_custom_setting_public_key(setting),
             dest->has_unsaved_value);
 
-    if (include_meta) {
+    if (meta) {
         dest->has_meta = true;
-        LOG_DBG("Custom settings proto meta start: subsystem=%s key=%s",
-                setting->custom_subsystem_id, zmk_custom_setting_public_key(setting));
-        ret = setting_meta_to_proto(setting, &dest->meta);
-        if (ret < 0) {
-            dest->has_meta = false;
-            return ret;
-        }
-        LOG_DBG("Custom settings proto meta ready: subsystem=%s key=%s constraints=%u",
-                setting->custom_subsystem_id, zmk_custom_setting_public_key(setting),
-                (uint32_t)dest->meta.constraints_count);
+        custom_settings_prepare_meta(setting, meta, &dest->meta);
     }
 
     if (include_value &&
@@ -1023,18 +950,23 @@ static bool encode_notification_payload(pb_ostream_t *stream, const pb_field_t *
 }
 #endif
 
+/* One owner from preparation through synchronous encoding. On either split
+ * role the public notification lives directly inside its relay envelope. */
 static K_MUTEX_DEFINE(notification_buffer_lock);
-static cormoran_zmk_custom_settings_Notification notification_buffer;
-#if IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_SPLIT_RPC_RELAY) &&                                      \
-    !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+#if IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_SPLIT_RPC_RELAY)
+static cormoran_zmk_custom_settings_RelayNotification relay_buffer;
+static cormoran_zmk_custom_settings_Notification *const notification_buffer =
+    &relay_buffer.notification;
+#if !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
 static struct zmk_custom_settings_relay_notification notification_relay_event_buffer;
-static cormoran_zmk_custom_settings_RelayNotification notification_relay_buffer;
+#endif
+#else
+static cormoran_zmk_custom_settings_Notification local_notification;
+static cormoran_zmk_custom_settings_Notification *const notification_buffer = &local_notification;
 #endif
 
 #if IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_SPLIT_RPC_RELAY) &&                                      \
     IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) && ZMK_CUSTOM_SETTINGS_LOCAL_STUDIO_RPC
-static K_MUTEX_DEFINE(relay_notification_decode_lock);
-static cormoran_zmk_custom_settings_RelayNotification relay_notification_decode_buffer;
 /* Sized to the relay envelope, not CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE:
  * a peripheral may include a value up to whatever fits
  * ZMK_CUSTOM_SETTINGS_RELAY_PAYLOAD_MAX_SIZE (see the retry-without-value
@@ -1046,11 +978,12 @@ static struct bounded_decode_scratch relay_notification_value_decode_scratch = {
     .capacity = ZMK_CUSTOM_SETTINGS_RELAY_PAYLOAD_MAX_SIZE,
 };
 
-static int relayed_notification_to_public(const struct zmk_custom_settings_relay_notification *ev,
-                                          cormoran_zmk_custom_settings_Notification *notification) {
-    k_mutex_lock(&relay_notification_decode_lock, K_FOREVER);
-
-    cormoran_zmk_custom_settings_RelayNotification *relay = &relay_notification_decode_buffer;
+static int decode_relay_locked(const struct zmk_custom_settings_relay_notification *ev) {
+    if (ev->payload_size > sizeof(ev->payload)) {
+        return -EMSGSIZE;
+    }
+    cormoran_zmk_custom_settings_RelayNotification *relay = &relay_buffer;
+    cormoran_zmk_custom_settings_Notification *notification = &relay->notification;
     *relay = (cormoran_zmk_custom_settings_RelayNotification)
         cormoran_zmk_custom_settings_RelayNotification_init_zero;
     /* Wired via Notification's message-level oneof precallback, not in
@@ -1062,46 +995,13 @@ static int relayed_notification_to_public(const struct zmk_custom_settings_relay
     pb_istream_t stream = pb_istream_from_buffer(ev->payload, ev->payload_size);
     if (!pb_decode(&stream, cormoran_zmk_custom_settings_RelayNotification_fields, relay)) {
         LOG_WRN("Failed to decode relayed custom settings notification: %s", PB_GET_ERROR(&stream));
-        k_mutex_unlock(&relay_notification_decode_lock);
         return -EIO;
     }
 
-    *notification = relay->notification;
-    /* CRITICAL: the struct copy above brought along cb_notification_type,
-     * whose funcs union still holds the DECODE-role precallback wired before
-     * pb_decode(). nanopb's encoder invokes cb_<oneof>.funcs.encode for
-     * PB_LTYPE_SUBMSG_W_CB arms too (pb_encode.c, "Message callback is
-     * stored right before pSize"), so re-encoding this notification with the
-     * stale callback in place makes the precallback run in encode context
-     * and overwrite the SettingValue union with the decode callback's
-     * pointers - observed on real hardware as every relayed INT32 turning
-     * into 362819 (0x58943, the Thumb address of decode_into_bounded_scratch)
-     * and every relayed BYTES/STRING value vanishing. Clear it so the
-     * republish encode sees no message-level callback. */
-    notification->cb_notification_type = (pb_callback_t){0};
-    if (notification->which_notification_type !=
-            cormoran_zmk_custom_settings_Notification_setting_tag ||
-        !notification->notification_type.setting.has_setting) {
-        k_mutex_unlock(&relay_notification_decode_lock);
+    cormoran_zmk_custom_settings_Setting *setting =
+        prepare_republish(notification, &relay_notification_value_decode_scratch);
+    if (!setting) {
         return 0;
-    }
-
-    /* notification->notification_type.setting.setting.value's
-     * bytes_value/string_value (if that is the active oneof arm) is still
-     * wired for DECODE at this point (it was just copied out of `relay`
-     * above) - retarget it to stream the captured bytes back out, since the
-     * caller (relay_notification_work_handler) republishes `notification` to
-     * the local Studio session via a fresh pb_encode. */
-    if (notification->notification_type.setting.setting.has_value) {
-        retarget_value_to_encode_scratch(&notification->notification_type.setting.setting.value,
-                                         &relay_notification_value_decode_scratch);
-    }
-    /* Same retarget for the optional default_value, whose BYTES/STRING arm was
-     * decoded into its own scratch above. */
-    if (notification->notification_type.setting.setting.has_default_value) {
-        retarget_value_to_encode_scratch(
-            &notification->notification_type.setting.setting.default_value,
-            &relay_notification_default_decode_scratch);
     }
 
     if (relay->has_custom_subsystem_id) {
@@ -1109,15 +1009,12 @@ static int relayed_notification_to_public(const struct zmk_custom_settings_relay
         int ret = custom_subsystem_index_for_identifier(relay->custom_subsystem_id,
                                                         &custom_subsystem_index);
         if (ret < 0) {
-            k_mutex_unlock(&relay_notification_decode_lock);
             return ret;
         }
-        notification->notification_type.setting.setting.custom_subsystem_index =
-            custom_subsystem_index;
+        setting->custom_subsystem_index = custom_subsystem_index;
     }
-    notification->notification_type.setting.setting.source = ev->source;
+    setting->source = ev->source;
 
-    k_mutex_unlock(&relay_notification_decode_lock);
     return 0;
 }
 
@@ -1201,14 +1098,16 @@ static int raise_setting_notification(const struct zmk_custom_setting *setting,
                                       uint32_t source) {
     k_mutex_lock(&notification_buffer_lock, K_FOREVER);
 
-    cormoran_zmk_custom_settings_Notification *notification = &notification_buffer;
+    cormoran_zmk_custom_settings_Notification *notification = notification_buffer;
     *notification = (cormoran_zmk_custom_settings_Notification)
         cormoran_zmk_custom_settings_Notification_init_zero;
     notification->which_notification_type = cormoran_zmk_custom_settings_Notification_setting_tag;
     notification->notification_type.setting.kind = kind;
     notification->notification_type.setting.has_setting = true;
+    /* Notification encoding completes before raise returns. */
+    struct constraint_list meta;
     int ret = setting_to_proto(setting, &notification->notification_type.setting.setting,
-                               include_value, include_meta, include_default, source);
+                               include_value, include_meta ? &meta : NULL, include_default, source);
     if (ret < 0) {
         k_mutex_unlock(&notification_buffer_lock);
         return ret;
@@ -1221,14 +1120,11 @@ static int raise_setting_notification(const struct zmk_custom_setting *setting,
     *relay_notification = (struct zmk_custom_settings_relay_notification){
         .source = ZMK_RELAY_EVENT_SOURCE_SELF,
     };
-    cormoran_zmk_custom_settings_RelayNotification *relay = &notification_relay_buffer;
-    *relay = (cormoran_zmk_custom_settings_RelayNotification)
-        cormoran_zmk_custom_settings_RelayNotification_init_zero;
+    cormoran_zmk_custom_settings_RelayNotification *relay = &relay_buffer;
     relay->has_custom_subsystem_id = true;
     copy_string(relay->custom_subsystem_id, sizeof(relay->custom_subsystem_id),
                 setting->custom_subsystem_id);
     relay->has_notification = true;
-    relay->notification = *notification;
     pb_ostream_t stream =
         pb_ostream_from_buffer(relay_notification->payload, sizeof(relay_notification->payload));
     bool encoded = pb_encode(&stream, cormoran_zmk_custom_settings_RelayNotification_fields, relay);
@@ -1609,8 +1505,11 @@ static int handle_private_get_setting(const struct zmk_custom_settings_setting_r
     resp->response_type.get_setting = (cormoran_zmk_custom_settings_GetSettingResponse)
         cormoran_zmk_custom_settings_GetSettingResponse_init_zero;
     resp->response_type.get_setting.has_setting = true;
+    /* Studio encodes after the handler returns and before the next request. */
+    static struct constraint_list response_meta;
     int ret = setting_to_proto(setting, &resp->response_type.get_setting.setting, true,
-                               include_meta, include_default, ZMK_CUSTOM_SETTING_SOURCE_LOCAL);
+                               include_meta ? &response_meta : NULL, include_default,
+                               ZMK_CUSTOM_SETTING_SOURCE_LOCAL);
     if (ret < 0) {
         resp->which_response_type = 0;
         return ret;
@@ -2702,7 +2601,8 @@ static int process_request(const cormoran_zmk_custom_settings_Request *req,
     }
 }
 
-#if IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_SPLIT_RPC_RELAY)
+#if IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_SPLIT_RPC_RELAY) &&                                      \
+    !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
 static void relay_ref_to_private(const cormoran_zmk_custom_settings_RelaySettingRef *src,
                                  struct zmk_custom_settings_setting_ref *dest) {
     *dest = (struct zmk_custom_settings_setting_ref){0};
@@ -3143,7 +3043,7 @@ static int custom_settings_rpc_bytes_converter_test_init(void) {
     static cormoran_zmk_custom_settings_Setting proto_setting;
     proto_setting =
         (cormoran_zmk_custom_settings_Setting)cormoran_zmk_custom_settings_Setting_init_zero;
-    ret = setting_to_proto(setting, &proto_setting, true, false, false,
+    ret = setting_to_proto(setting, &proto_setting, true, NULL, false,
                            ZMK_CUSTOM_SETTING_SOURCE_LOCAL);
     if (ret < 0) {
         return ret;
@@ -3240,7 +3140,7 @@ static int custom_settings_default_value_test_init(void) {
     /* At default, no default_value even when requested. */
     proto_setting =
         (cormoran_zmk_custom_settings_Setting)cormoran_zmk_custom_settings_Setting_init_zero;
-    ret = setting_to_proto(int_setting, &proto_setting, true, false, true,
+    ret = setting_to_proto(int_setting, &proto_setting, true, NULL, true,
                            ZMK_CUSTOM_SETTING_SOURCE_LOCAL);
     if (ret < 0) {
         return ret;
@@ -3258,7 +3158,7 @@ static int custom_settings_default_value_test_init(void) {
     }
     proto_setting =
         (cormoran_zmk_custom_settings_Setting)cormoran_zmk_custom_settings_Setting_init_zero;
-    ret = setting_to_proto(int_setting, &proto_setting, true, false, true,
+    ret = setting_to_proto(int_setting, &proto_setting, true, NULL, true,
                            ZMK_CUSTOM_SETTING_SOURCE_LOCAL);
     if (ret < 0) {
         return ret;
@@ -3277,7 +3177,7 @@ static int custom_settings_default_value_test_init(void) {
     /* Not requested: absent even though the value now differs. */
     proto_setting =
         (cormoran_zmk_custom_settings_Setting)cormoran_zmk_custom_settings_Setting_init_zero;
-    ret = setting_to_proto(int_setting, &proto_setting, true, false, false,
+    ret = setting_to_proto(int_setting, &proto_setting, true, NULL, false,
                            ZMK_CUSTOM_SETTING_SOURCE_LOCAL);
     if (ret < 0) {
         return ret;
@@ -3306,7 +3206,7 @@ static int custom_settings_default_value_test_init(void) {
     }
     proto_setting =
         (cormoran_zmk_custom_settings_Setting)cormoran_zmk_custom_settings_Setting_init_zero;
-    ret = setting_to_proto(string_setting, &proto_setting, true, false, true,
+    ret = setting_to_proto(string_setting, &proto_setting, true, NULL, true,
                            ZMK_CUSTOM_SETTING_SOURCE_LOCAL);
     if (ret < 0) {
         return ret;
@@ -3470,7 +3370,7 @@ static int custom_settings_list_keyspace_test_init(void) {
      * not the ordinal storage name / raw blob. */
     cormoran_zmk_custom_settings_Setting proto_setting =
         cormoran_zmk_custom_settings_Setting_init_zero;
-    ret = setting_to_proto(created, &proto_setting, true, false, false,
+    ret = setting_to_proto(created, &proto_setting, true, NULL, false,
                            ZMK_CUSTOM_SETTING_SOURCE_LOCAL);
     if (ret < 0) {
         LOG_ERR("List keyspace test: setting_to_proto failed: %d", ret);
@@ -3593,7 +3493,7 @@ static int custom_settings_chunked_rpc_test_init(void) {
     static cormoran_zmk_custom_settings_Setting proto_setting;
     proto_setting =
         (cormoran_zmk_custom_settings_Setting)cormoran_zmk_custom_settings_Setting_init_zero;
-    ret = setting_to_proto(setting, &proto_setting, true, false, false,
+    ret = setting_to_proto(setting, &proto_setting, true, NULL, false,
                            ZMK_CUSTOM_SETTING_SOURCE_LOCAL);
     if (ret < 0) {
         return ret;
@@ -3692,7 +3592,7 @@ static int custom_settings_large_chunked_rpc_test_init(void) {
     static cormoran_zmk_custom_settings_Setting proto_setting;
     proto_setting =
         (cormoran_zmk_custom_settings_Setting)cormoran_zmk_custom_settings_Setting_init_zero;
-    ret = setting_to_proto(setting, &proto_setting, true, false, false,
+    ret = setting_to_proto(setting, &proto_setting, true, NULL, false,
                            ZMK_CUSTOM_SETTING_SOURCE_LOCAL);
     if (ret < 0) {
         return ret;
@@ -3837,12 +3737,55 @@ static int custom_settings_request_decode_regression_test_init(void) {
 
 SYS_INIT(custom_settings_request_decode_regression_test_init, APPLICATION, 99);
 
+/* Golden SettingMeta from the inline schema. A client built against that
+ * schema must still see the same ordered constraints, values and labels. */
+static int test_metadata_wire_format(void) {
+    static const struct zmk_custom_setting_value values[] = {
+        {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 1},
+        {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 2},
+    };
+    static const char *const labels[] = {"A", "B"};
+    static const struct zmk_custom_setting_constraint constraints[] = {
+        {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_NONE},
+        {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_RANGE,
+         .range = {.min = {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 1},
+                   .max = {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 2}}},
+        {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_OPTIONS, .options = {values, labels, 2}},
+        {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_LAYER_ID},
+        {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_BEHAVIOR_ID},
+    };
+    const struct zmk_custom_setting setting = {
+        .constraints = constraints,
+        .constraints_count = ARRAY_SIZE(constraints),
+    };
+    static const uint8_t expected[] = {
+        0x22, 10, 0x0a, 8,    0x0a, 2,   0x10, 1, 0x12, 2, 0x10, 2, /* range */
+        0x22, 16, 0x12, 14,   0x0a, 2,   0x10, 1, 0x0a, 2, 0x10, 2, /* options */
+        0x12, 1,  'A',  0x12, 1,    'B', 0x22, 2, 0x22, 0,          /* layer */
+        0x22, 2,  0x2a, 0,                                          /* behavior */
+    };
+    struct constraint_list list;
+    cormoran_zmk_custom_settings_SettingMeta meta;
+    custom_settings_prepare_meta(&setting, &list, &meta);
+    uint8_t wire[sizeof(expected)];
+    for (int pass = 0; pass < 2; pass++) {
+        pb_ostream_t out = pb_ostream_from_buffer(wire, sizeof(wire));
+        if (!pb_encode(&out, cormoran_zmk_custom_settings_SettingMeta_fields, &meta) ||
+            out.bytes_written != sizeof(expected) || memcmp(wire, expected, sizeof(wire))) {
+            LOG_ERR("Legacy metadata wire mismatch on pass %d", pass);
+            return -EINVAL;
+        }
+    }
+    LOG_INF("PASS: custom_settings_metadata_wire range options labels layer behavior");
+    return 0;
+}
+
 /*
  * Regression test for the second oneof-callback hazard found on real
  * hardware (split rig): a Notification DECODED with the message-level
  * precallback wired must have cb_notification_type cleared before it is
  * RE-ENCODED (the central's relayed-notification republish path,
- * relayed_notification_to_public). nanopb's encoder invokes
+ * decode_relay_locked). nanopb's encoder invokes
  * cb_<oneof>.funcs.encode for SUBMSG_W_CB arms, and after a struct copy the
  * funcs union still holds the decode precallback - which then runs in
  * encode context and overwrites the value union with the decode callback's
@@ -3852,6 +3795,9 @@ SYS_INIT(custom_settings_request_decode_regression_test_init, APPLICATION, 99);
  * asserts both an INT32 and a STRING value survive the round trip.
  */
 static int custom_settings_notification_reencode_regression_test_init(void) {
+    if (test_metadata_wire_format()) {
+        return -EINVAL;
+    }
     static uint8_t value_buf[64];
     static struct bounded_decode_scratch value_scratch = {.buf = value_buf,
                                                           .capacity = sizeof(value_buf) - 1};
@@ -3872,6 +3818,10 @@ static int custom_settings_notification_reencode_regression_test_init(void) {
         src.notification_type.setting.has_setting = true;
         copy_string(src.notification_type.setting.setting.key,
                     sizeof(src.notification_type.setting.setting.key), "int32_value");
+        struct constraint_list meta;
+        src.notification_type.setting.setting.has_meta = true;
+        custom_settings_prepare_meta(zmk_custom_setting_find("test", "int_value"), &meta,
+                                     &src.notification_type.setting.setting.meta);
         src.notification_type.setting.setting.has_value = true;
         if (use_string) {
             payload_scratch.size = sizeof(str_payload) - 1;
@@ -3893,7 +3843,7 @@ static int custom_settings_notification_reencode_regression_test_init(void) {
             return -EIO;
         }
 
-        /* 2. Decode it the way relayed_notification_to_public does. */
+        /* 2. Decode it the way decode_relay_locked does. */
         cormoran_zmk_custom_settings_Notification decoded =
             cormoran_zmk_custom_settings_Notification_init_zero;
         value_scratch.size = 0;
@@ -3909,15 +3859,17 @@ static int custom_settings_notification_reencode_regression_test_init(void) {
          * re-encode. Without the cb clear this second encode corrupts the
          * value (the hardware bug). */
         cormoran_zmk_custom_settings_Notification republish = decoded;
-        republish.cb_notification_type = (pb_callback_t){0};
-        if (republish.notification_type.setting.setting.has_value) {
-            retarget_value_to_encode_scratch(&republish.notification_type.setting.setting.value,
-                                             &value_scratch);
-        }
+        prepare_republish(&republish, &value_scratch);
+        size_t original_size = out.bytes_written;
         out = pb_ostream_from_buffer(wire2, sizeof(wire2));
         if (!pb_encode(&out, cormoran_zmk_custom_settings_Notification_fields, &republish)) {
             LOG_ERR("notification reencode regression: re-encode failed: %s", PB_GET_ERROR(&out));
             return -EIO;
+        }
+
+        if (original_size != out.bytes_written || memcmp(wire, wire2, original_size)) {
+            LOG_ERR("Relayed metadata or value changed on the wire");
+            return -EINVAL;
         }
 
         /* 4. Decode the re-encoded wire and check the value survived. */
@@ -4220,6 +4172,7 @@ SYS_INIT(custom_settings_reset_keyspace_test_init, APPLICATION, 99);
 #endif
 
 #if IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_SPLIT_RPC_RELAY)
+#if !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
 static int relay_request_listener(const zmk_event_t *eh) {
     const struct zmk_custom_settings_relay_request *ev = as_zmk_custom_settings_relay_request(eh);
     if (!ev) {
@@ -4243,6 +4196,10 @@ static int relay_request_listener(const zmk_event_t *eh) {
     return ZMK_EV_EVENT_BUBBLE;
 }
 
+ZMK_LISTENER(custom_settings_relay_request, relay_request_listener);
+ZMK_SUBSCRIPTION(custom_settings_relay_request, zmk_custom_settings_relay_request);
+#endif
+
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) && ZMK_CUSTOM_SETTINGS_LOCAL_STUDIO_RPC
 static void relay_notification_work_handler(struct k_work *work);
 
@@ -4256,16 +4213,14 @@ static void relay_notification_work_handler(struct k_work *work) {
     struct zmk_custom_settings_relay_notification ev;
     while (k_msgq_get(&relay_notification_msgq, &ev, K_NO_WAIT) == 0) {
         k_mutex_lock(&notification_buffer_lock, K_FOREVER);
-        notification_buffer = (cormoran_zmk_custom_settings_Notification)
-            cormoran_zmk_custom_settings_Notification_init_zero;
-        int ret = relayed_notification_to_public(&ev, &notification_buffer);
+        int ret = decode_relay_locked(&ev);
         if (ret < 0) {
             LOG_WRN("Failed to convert relayed custom settings notification: %d", ret);
             k_mutex_unlock(&notification_buffer_lock);
             continue;
         }
 
-        ret = raise_encoded_studio_notification(&notification_buffer);
+        ret = raise_encoded_studio_notification(notification_buffer);
         if (ret < 0) {
             LOG_WRN("Failed to raise relayed custom settings notification: %d", ret);
         }
@@ -4298,8 +4253,6 @@ static int relay_notification_listener(const zmk_event_t *eh) {
 }
 #endif
 
-ZMK_LISTENER(custom_settings_relay_request, relay_request_listener);
-ZMK_SUBSCRIPTION(custom_settings_relay_request, zmk_custom_settings_relay_request);
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) && ZMK_CUSTOM_SETTINGS_LOCAL_STUDIO_RPC
 ZMK_LISTENER(custom_settings_relay_notification, relay_notification_listener);
 ZMK_SUBSCRIPTION(custom_settings_relay_notification, zmk_custom_settings_relay_notification);

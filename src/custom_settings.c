@@ -65,12 +65,16 @@ static bool value_equals(const struct zmk_custom_setting_value *a,
     }
 }
 
-void copy_value(struct zmk_custom_setting_value *dest, const struct zmk_custom_setting_value *src) {
-    *dest = *src;
+void normalize_string(struct zmk_custom_setting_value *dest) {
     if (dest->type == ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING) {
         dest->string_value[CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE] = '\0';
         dest->size = bounded_strlen(dest->string_value, CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE);
     }
+}
+
+void copy_value(struct zmk_custom_setting_value *dest, const struct zmk_custom_setting_value *src) {
+    *dest = *src;
+    normalize_string(dest);
 }
 
 /*
@@ -437,16 +441,15 @@ static void set_setting_has_persistent_value(const struct zmk_custom_setting *se
  * Materialize the current MEMORY value (never a temporary override) as a
  * fixed carrier, or NULL when a blob payload does not fit the carrier
  * (callers must then use zmk_custom_setting_read_into / the raw blob path
- * instead). Array elements are stored as carriers already and are returned
- * in place; a scalar or a carrier-sized blob value is materialized into the
- * shared effective_scratch_value (custom_settings_lock held, like every scratch in
- * this file).
+ * instead). The returned scratch is valid under custom_settings_lock until
+ * the next read.
  */
-static const struct zmk_custom_setting_value *
+const struct zmk_custom_setting_value *
 memory_value_locked(const struct zmk_custom_setting *setting) {
     if (zmk_custom_setting_is_array(setting) &&
         setting->array_index != ZMK_CUSTOM_SETTING_ARRAY_NONE) {
-        return &setting->array_state->values[setting->array_index];
+        array_load_locked(setting, &effective_scratch_value);
+        return &effective_scratch_value;
     }
 
     const struct zmk_custom_setting_state *state = setting->state;
@@ -1116,13 +1119,13 @@ int zmk_custom_setting_deserialize_rpc_value(const struct zmk_custom_setting *se
 }
 
 /* Store `value` as `setting`'s in-memory value, routing to the right
- * backing storage: array element carrier, blob store, or the inline scalar
+ * backing storage: array slot, blob store, or the inline scalar
  * state union. Caller must hold custom_settings_lock. */
 static int store_memory_value_locked(const struct zmk_custom_setting *setting,
                                      const struct zmk_custom_setting_value *value) {
     if (zmk_custom_setting_is_array(setting) &&
         setting->array_index != ZMK_CUSTOM_SETTING_ARRAY_NONE) {
-        copy_value(&setting->array_state->values[setting->array_index], value);
+        array_store_locked(setting, setting->array_index, value);
         return 0;
     }
 
@@ -2222,7 +2225,7 @@ void init_setting_state_locked(const struct zmk_custom_setting *setting) {
          * instead of walking "sibling" registrations. */
         struct zmk_custom_setting_array_state *array_state = setting->array_state;
         for (uint32_t index = 0; index < array_state->max_size; index++) {
-            copy_value(&array_state->values[index], &array_state->defaults[index]);
+            array_store_locked(setting, index, &array_state->defaults[index]);
             array_state->has_persistent[index] = false;
             array_state->dirty[index] = false;
         }

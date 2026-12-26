@@ -47,7 +47,9 @@ unittest` auto-discovery -- it needs real firmware ELFs. SKIPs if not built.
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -102,16 +104,19 @@ def _elf(env_name: str, default_rel: str) -> Path:
 
 
 def _load_protos():
-    studio_proto_dir = rh.find_studio_proto_dir(REPO_ROOT)
+    # In a shared West workspace the module is a worktree below the topdir.
+    messages = subprocess.check_output(
+        ["west", "list", "zmk-studio-messages", "-f", "{abspath}"],
+        cwd=REPO_ROOT,
+        text=True,
+    ).strip()
+    studio_proto_dir = Path(messages) / "proto" / "zmk"
     studio_pb2 = rh.load_studio_pb2(studio_proto_dir)  # also puts out_dir on sys.path
     import custom_pb2  # noqa: E402  (compiled alongside studio_pb2)
 
     # custom_settings.proto uses proto3 `optional` fields, which protoc <3.15
     # (the container ships 3.12) only compiles with an explicit opt-in flag not
     # exposed by renode_harness.compile_protos -- so invoke protoc directly here.
-    import subprocess
-    import tempfile
-
     out = Path(tempfile.mkdtemp(prefix="cs-proto-"))
     proto = (
         REPO_ROOT
@@ -359,16 +364,26 @@ class CustomSettingsUsbWiredSplitRelayTest(unittest.TestCase):
         )
         self.__class__.subsystem_index = index
 
+    def _assert_sample_range(self, setting):
+        self.assertTrue(setting.HasField("meta"))
+        self.assertEqual(len(setting.meta.constraints), 1)
+        constraint = setting.meta.constraints[0]
+        self.assertEqual(constraint.WhichOneof("constraint_type"), "range")
+        self.assertTrue(constraint.range.min.HasField("int32_value"))
+        self.assertEqual(constraint.range.min.int32_value, 0)
+        self.assertEqual(constraint.range.max.int32_value, 100)
+
     def test_02_central_get_default(self):
-        cs = self._await_response(
-            self._send_custom(self._get_setting(SAMPLE_INT32_KEY))
-        )
+        req = self._get_setting(SAMPLE_INT32_KEY)
+        req.get_setting.require_meta = True
+        cs = self._await_response(self._send_custom(req))
         self.assertIsNotNone(cs, "no response to local GetSetting")
         self.assertEqual(cs.WhichOneof("response_type"), "get_setting", str(cs))
         setting = cs.get_setting.setting
         self.assertEqual(setting.key, SAMPLE_INT32_KEY)
         self.assertEqual(setting.value.int32_value, SAMPLE_INT32_DEFAULT)
         self.assertEqual(setting.source, SOURCE_LOCAL)
+        self._assert_sample_range(setting)
 
     def test_03_central_write_and_reget(self):
         new_val = 55
@@ -446,9 +461,9 @@ class CustomSettingsUsbWiredSplitRelayTest(unittest.TestCase):
         # carry back the value written in test_05, proving it landed on the
         # peripheral and is re-readable across the relay.
         self.__class__._notifications = []
-        self._send_custom(
-            self._list_settings(key=SAMPLE_INT32_KEY, source=SOURCE_PERIPHERAL)
-        )
+        req = self._list_settings(key=SAMPLE_INT32_KEY, source=SOURCE_PERIPHERAL)
+        req.list_settings.require_meta = True
+        self._send_custom(req)
 
         found = None
         deadline = time.monotonic() + 20.0
@@ -464,6 +479,7 @@ class CustomSettingsUsbWiredSplitRelayTest(unittest.TestCase):
             "host never received a relayed list-item notification for the peripheral "
             f"{SAMPLE_INT32_KEY} (peripheral console tail:\n{self.p_buf[-800:]})",
         )
+        self._assert_sample_range(found)
         self.assertEqual(
             found.value.int32_value,
             77,
