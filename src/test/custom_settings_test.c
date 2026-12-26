@@ -1195,6 +1195,89 @@ static int test_array_insert_remove(void) {
     return 0;
 }
 
+static const struct zmk_custom_setting_value flags_defaults[] = {
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL, .bool_value = true},
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL, .bool_value = false},
+};
+ZMK_CUSTOM_SETTING_ARRAY_DEFINE(test_flags, "test", "flags", ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL, 2,
+                                1, flags_defaults, ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC,
+                                ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                                ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                                ZMK_CUSTOM_SETTING_NO_CONSTRAINT);
+BUILD_ASSERT(sizeof(test_flags_values) == 2 * sizeof(bool));
+BUILD_ASSERT(sizeof(test_array_setting_values) == 3 * sizeof(int32_t));
+
+static const struct zmk_custom_setting_value text_defaults[] = {
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING, .string_value = "old"},
+};
+ZMK_CUSTOM_SETTING_ARRAY_DEFINE(test_text, "test", "text", ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING, 1,
+                                1, text_defaults, ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC,
+                                ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                                ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                                ZMK_CUSTOM_SETTING_NO_CONSTRAINT);
+
+static const struct zmk_custom_setting_value binary_defaults[] = {
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES},
+};
+ZMK_CUSTOM_SETTING_ARRAY_DEFINE(test_binary, "test", "binary", ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES,
+                                1, 1, binary_defaults,
+                                ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC,
+                                ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                                ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                                ZMK_CUSTOM_SETTING_NO_CONSTRAINT);
+
+#define TEST_CHECK(condition)                                                                      \
+    do {                                                                                           \
+        if (!(condition)) {                                                                        \
+            LOG_ERR("%s:%d failed: %s", __func__, __LINE__, #condition);                           \
+            return -EINVAL;                                                                        \
+        }                                                                                          \
+    } while (0)
+
+static int test_array_slot_types(void) {
+    struct zmk_custom_setting_value out;
+    const enum zmk_custom_setting_write_mode memory = ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY;
+    TEST_CHECK(zmk_custom_setting_array_insert_at(&test_flags, 0,
+                                                  &ZMK_CUSTOM_SETTING_VALUE_BOOL(false),
+                                                  ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST) == 0);
+    TEST_CHECK(zmk_custom_setting_array_pop_back(&test_flags, &out, memory) == 0);
+    TEST_CHECK(out.type == ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL);
+    TEST_CHECK(out.bool_value);
+    TEST_CHECK(zmk_custom_setting_read_array_by_key("test", "flags", 0, &out) == 0);
+    TEST_CHECK(!out.bool_value);
+
+    /* Legacy string defaults can omit size. Embedded NULs in BYTES must
+     * survive the same storage path without string normalization. */
+    TEST_CHECK(zmk_custom_setting_read_array_by_key("test", "text", 0, &out) == 0);
+    TEST_CHECK(out.size == 3);
+    TEST_CHECK(strcmp(out.string_value, "old") == 0);
+    TEST_CHECK(zmk_custom_setting_write_array_by_key("test", "text", 0,
+                                                     &ZMK_CUSTOM_SETTING_VALUE_STRING("new"),
+                                                     ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST) == 0);
+    TEST_CHECK(zmk_custom_setting_write_array_by_key("test", "binary", 0,
+                                                     &ZMK_CUSTOM_SETTING_VALUE_BYTES(1, 0, 2),
+                                                     ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST) == 0);
+    TEST_CHECK(zmk_custom_setting_write_array_by_key(
+                   "test", "text", 0, &ZMK_CUSTOM_SETTING_VALUE_STRING("x"), memory) == 0);
+    TEST_CHECK(zmk_custom_setting_write_array_by_key(
+                   "test", "binary", 0, &ZMK_CUSTOM_SETTING_VALUE_BYTES(0), memory) == 0);
+    TEST_CHECK(settings_load_subtree("custom_settings") == 0);
+    TEST_CHECK(zmk_custom_setting_array_size(&test_flags) == 2);
+    TEST_CHECK(zmk_custom_setting_read_array_by_key("test", "flags", 1, &out) == 0);
+    TEST_CHECK(out.bool_value);
+    TEST_CHECK(zmk_custom_setting_read_array_by_key("test", "text", 0, &out) == 0);
+    TEST_CHECK(out.size == 3);
+    TEST_CHECK(strcmp(out.string_value, "new") == 0);
+    TEST_CHECK(zmk_custom_setting_read_array_by_key("test", "binary", 0, &out) == 0);
+    TEST_CHECK(out.size == 3);
+    TEST_CHECK(memcmp(out.bytes_value, (uint8_t[]){1, 0, 2}, 3) == 0);
+    TEST_CHECK(zmk_custom_setting_reset(&test_flags) == 0);
+    TEST_CHECK(zmk_custom_setting_reset(&test_text) == 0);
+    TEST_CHECK(zmk_custom_setting_reset(&test_binary) == 0);
+    LOG_INF("PASS: custom_settings_array_slots bool string bytes");
+    return 0;
+}
+
 /* Backward-compat check for the storage schema: writes raw per-index
  * records exactly as the pre-P3 one-registration-per-element design would
  * have written them (custom_settings/test/array_value/0, .../1, .../_size),
@@ -1265,11 +1348,53 @@ static int test_array_storage_backward_compat(void) {
 
     LOG_INF("PASS: custom_settings_array_storage_backward_compat size=2 values={11,22}");
 
-    ret = zmk_custom_setting_reset(array_setting);
-    if (ret < 0) {
-        return ret;
-    }
+    const enum zmk_custom_setting_write_mode memory = ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY;
+    const enum zmk_custom_setting_write_mode temporary = ZMK_CUSTOM_SETTING_WRITE_MODE_TEMPORARY;
+    const struct zmk_custom_setting_value value = ZMK_CUSTOM_SETTING_VALUE_INT32(99);
+    const struct zmk_custom_setting *first =
+        zmk_custom_setting_find_array_element("test", "array_value", 0);
+    TEST_CHECK(first);
+    TEST_CHECK(zmk_custom_setting_write(first, &value, temporary) == 0);
+    TEST_CHECK(zmk_custom_setting_has_unsaved_value(array_setting));
+    TEST_CHECK(zmk_custom_setting_array_insert_at(array_setting, 0, &value, temporary) == -EINVAL);
+    TEST_CHECK(zmk_custom_setting_array_size(array_setting) == old_size);
+    TEST_CHECK(expect_int_value(first, 99) == 0);
 
+    /* Inserting at zero must leave the saved record at zero available for discard. */
+    TEST_CHECK(zmk_custom_setting_array_insert_at(array_setting, 0, &value, memory) == 0);
+    TEST_CHECK(zmk_custom_setting_discard(array_setting) == 0);
+    TEST_CHECK(expect_int_value(first, 11) == 0);
+    TEST_CHECK(!zmk_custom_setting_has_unsaved_value(array_setting));
+
+    /* Once the length matches again the shifted slot must still be dirty. */
+    TEST_CHECK(zmk_custom_setting_array_remove_at(array_setting, 0, NULL, memory) == 0);
+    TEST_CHECK(zmk_custom_setting_array_push_back(array_setting, &value, memory) == 0);
+    TEST_CHECK(zmk_custom_setting_has_unsaved_value(first));
+    TEST_CHECK(zmk_custom_setting_has_unsaved_value(array_setting));
+
+    uint32_t count = UINT32_MAX;
+    TEST_CHECK(zmk_custom_setting_array_pop_back(array_setting, NULL, memory) == 0);
+    TEST_CHECK(zmk_custom_setting_array_pop_back(array_setting, NULL, memory) == 0);
+    TEST_CHECK(zmk_custom_settings_discard_scope("test", "array_value", NULL, &count) == 0);
+    TEST_CHECK(count == 0);
+    TEST_CHECK(zmk_custom_setting_array_size(array_setting) == old_size);
+    TEST_CHECK(expect_int_value(first, 11) == 0);
+    TEST_CHECK(expect_array_int_value_by_key("test", "array_value", 1, 22) == 0);
+
+    TEST_CHECK(zmk_custom_setting_array_pop_back(array_setting, NULL, memory) == 0);
+    TEST_CHECK(zmk_custom_setting_array_pop_back(array_setting, NULL, memory) == 0);
+    TEST_CHECK(zmk_custom_settings_save_scope("test", "array_value", NULL, &count) == 0);
+    TEST_CHECK(count == 0);
+    TEST_CHECK(zmk_custom_setting_array_push_back(array_setting, &value, memory) == 0);
+    TEST_CHECK(settings_load_subtree("custom_settings") == 0);
+    TEST_CHECK(zmk_custom_setting_array_size(array_setting) == 0);
+    TEST_CHECK(zmk_custom_settings_reset_scope("test", "array_value", NULL, &count) == 0);
+    TEST_CHECK(count == 0);
+    TEST_CHECK(settings_load_subtree("custom_settings") == 0);
+    TEST_CHECK(zmk_custom_setting_array_size(array_setting) == 3);
+    TEST_CHECK(expect_int_value(first, 1) == 0);
+    TEST_CHECK(expect_array_int_value_by_key("test", "array_value", 1, 2) == 0);
+    LOG_INF("PASS: custom_settings_array_shift_discard empty_scope");
     return 0;
 }
 
@@ -1926,6 +2051,18 @@ static int test_keyspace_lifecycle(void) {
         return ret;
     }
 
+    /* Both a short and an overlong INT32 fit the aggregate slot capacity.
+     * Neither is a valid typed record. */
+    const char *name = "custom_settings/test/macro/#0";
+    const uint8_t malformed[] = {'m', 'a', 'c', 'r', 'o', '/', 'x', 0, 1, 2, 3, 4, 5};
+    TEST_CHECK(settings_save_one(name, malformed, sizeof(malformed) - 2) == 0);
+    TEST_CHECK(settings_load_subtree(name) == 0);
+    TEST_CHECK(!test_macro_keyspace.slots[0].in_use);
+    TEST_CHECK(settings_save_one(name, malformed, sizeof(malformed)) == 0);
+    TEST_CHECK(settings_load_subtree(name) == 0);
+    TEST_CHECK(!test_macro_keyspace.slots[0].in_use);
+    TEST_CHECK(settings_delete(name) == 0);
+
     LOG_INF("PASS: custom_settings_keyspace_settings_load_rebind a=111 b=222 c=333");
 
     return 0;
@@ -2068,6 +2205,153 @@ static int test_record_settings(void) {
 }
 
 #if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCAL_IDS)
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCAL_ID_TYPE_SETTINGS_TABLE)
+ZMK_CUSTOM_SETTING_KEYSPACE_DEFINE(test_binding_keyspace, "test", "bind/",
+                                   ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR, 10, 16, 1,
+                                   ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC,
+                                   ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                                   ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                                   ZMK_CUSTOM_SETTING_NO_CONSTRAINT);
+
+static int test_keyspace_record_validation(void) {
+    const char *name = "custom_settings/test/bind/#0";
+    const uint8_t record[] = {'b', 'i', 'n', 'd', '/', 'a', 0, 5, 0, 4, 0, 7, 0};
+    const size_t truncated = sizeof("bind/a") + 3;
+
+    /* A partial parameter must not consume the keyspace's only slot. */
+    TEST_CHECK(settings_save_one(name, record, truncated) == 0);
+    TEST_CHECK(settings_load_subtree(name) == 0);
+    TEST_CHECK(!test_binding_keyspace.slots[0].in_use);
+    TEST_CHECK(zmk_custom_setting_large_pool_used(test_binding_keyspace.large_pool) == 0);
+
+    TEST_CHECK(settings_save_one(name, record, sizeof(record)) == 0);
+    TEST_CHECK(settings_load_subtree(name) == 0);
+    const struct zmk_custom_setting *entry =
+        zmk_custom_setting_keyspace_find(&test_binding_keyspace, "bind/a");
+    TEST_CHECK(entry);
+    const struct zmk_custom_setting_behavior_value expected = {5, 0x70004, 0};
+    TEST_CHECK(expect_behavior_value(entry, expected) == 0);
+
+    struct zmk_custom_setting_behavior_value native;
+    size_t size;
+    TEST_CHECK(zmk_custom_setting_read_into(entry, &native, sizeof(native), &size, NULL) == 0);
+    TEST_CHECK(size == sizeof(native));
+    TEST_CHECK(native.behavior_id == expected.behavior_id && native.param1 == expected.param1 &&
+               native.param2 == expected.param2);
+
+    /* Invalid replacements must leave the existing payload untouched. */
+    TEST_CHECK(settings_save_one(name, record, truncated) == 0);
+    TEST_CHECK(settings_load_subtree(name) == 0);
+    TEST_CHECK(expect_behavior_value(entry, expected) == 0);
+    TEST_CHECK(zmk_custom_setting_keyspace_delete(&test_binding_keyspace, "bind/a") == 0);
+    LOG_INF("PASS: custom_settings_keyspace_record_validation");
+    return 0;
+}
+
+static const struct zmk_custom_setting_value binding_defaults[3] = {
+    [0 ... 2] = {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR},
+};
+ZMK_CUSTOM_SETTING_ARRAY_DEFINE(test_bindings, "test", "bindings",
+                                ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR, 3, 0, binding_defaults,
+                                ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC,
+                                ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                                ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                                ZMK_CUSTOM_SETTING_NO_CONSTRAINT);
+BUILD_ASSERT(sizeof(test_bindings_values) == 3 * sizeof(struct zmk_custom_setting_behavior_value));
+
+static int test_binding_array_storage(void) {
+    const struct {
+        const char *key;
+        size_t len;
+        uint8_t bytes[10];
+        struct zmk_custom_setting_behavior_value expected;
+    } records[] = {
+        {"custom_settings/test/bindings/0", 2, {4, 0}, {4, 0, 0}},
+        {"custom_settings/test/bindings/1", 6, {5, 0, 4, 0, 7, 0}, {5, 0x70004, 0}},
+        {"custom_settings/test/bindings/2", 10, {6, 0, 1, 0, 0, 0, 2, 0, 0, 0}, {6, 1, 2}},
+    };
+    const uint32_t count = ARRAY_SIZE(records);
+    for (size_t i = 0; i < count; i++) {
+        TEST_CHECK(settings_save_one(records[i].key, records[i].bytes, records[i].len) == 0);
+    }
+    TEST_CHECK(settings_save_one("custom_settings/test/bindings/_size", &count, sizeof(count)) ==
+               0);
+    TEST_CHECK(settings_load_subtree("custom_settings") == 0);
+    TEST_CHECK(zmk_custom_setting_array_size(&test_bindings) == count);
+    for (size_t i = 0; i < count; i++) {
+        const struct zmk_custom_setting *view =
+            zmk_custom_setting_find_array_element("test", "bindings", i);
+        TEST_CHECK(view);
+        TEST_CHECK(expect_behavior_value(view, records[i].expected) == 0);
+        TEST_CHECK(settings_delete(records[i].key) == 0);
+    }
+    /* Save into empty storage so a no-op cannot pass the byte comparison. */
+    TEST_CHECK(zmk_custom_setting_save(&test_bindings) == 0);
+    for (size_t i = 0; i < count; i++) {
+        struct test_settings_record *saved = test_settings_find_record(records[i].key);
+        TEST_CHECK(saved);
+        TEST_CHECK(saved->len == records[i].len);
+        TEST_CHECK(memcmp(saved->data, records[i].bytes, saved->len) == 0);
+    }
+    struct zmk_custom_setting_value removed;
+    TEST_CHECK(zmk_custom_setting_array_remove_at(&test_bindings, 1, &removed,
+                                                  ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY) == 0);
+    TEST_CHECK(removed.type == ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR);
+    TEST_CHECK(removed.behavior_value.param1 == 0x70004);
+    TEST_CHECK(expect_behavior_value(zmk_custom_setting_find_array_element("test", "bindings", 1),
+                                     records[2].expected) == 0);
+    TEST_CHECK(zmk_custom_setting_save(&test_bindings) == 0);
+    TEST_CHECK(zmk_custom_setting_reset(&test_bindings) == 0);
+    LOG_INF("PASS: custom_settings_binding_records lengths=2,6,10");
+    return 0;
+}
+
+/* Replay the old packed format before ZMK has assigned local IDs. Use
+ * literal bytes so a coordinated encoder/decoder change cannot hide a break. */
+static int test_behavior_before_commit(void) {
+    const struct zmk_custom_setting *binding = zmk_custom_setting_find("test", "behavior_value");
+    const struct zmk_custom_setting *id = zmk_custom_setting_find("test", "behavior_id");
+    const uint8_t record[] = {4, 0, 4, 0, 7, 0};
+    const int32_t stored_id = 4;
+    struct zmk_custom_setting_behavior_value expected = {.behavior_id = 4, .param1 = 0x70004};
+    TEST_CHECK(binding);
+    TEST_CHECK(id);
+    TEST_CHECK(!zmk_behavior_find_behavior_name_from_local_id(stored_id));
+    TEST_CHECK(settings_save_one("custom_settings/test/behavior_value", record, sizeof(record)) ==
+               0);
+    TEST_CHECK(
+        settings_save_one("custom_settings/test/behavior_id", &stored_id, sizeof(stored_id)) == 0);
+    TEST_CHECK(settings_load_subtree("custom_settings") == 0);
+    TEST_CHECK(expect_behavior_value(binding, expected) == 0);
+    TEST_CHECK(expect_int_value(id, stored_id) == 0);
+
+    TEST_CHECK(zmk_custom_setting_set_behavior(binding, expected,
+                                               ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY) == -EINVAL);
+    TEST_CHECK(zmk_custom_setting_write(id, &ZMK_CUSTOM_SETTING_VALUE_INT32(stored_id),
+                                        ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY) == -EINVAL);
+    /* Zephyr ignores failed records and continues loading. The previous
+     * values must survive a partial parameter or an out-of-range local ID. */
+    const int32_t invalid_id = -1;
+    const uint8_t truncated[] = {7, 0, 1};
+    TEST_CHECK(settings_save_one("custom_settings/test/behavior_value", truncated,
+                                 sizeof(truncated)) == 0);
+    TEST_CHECK(settings_save_one("custom_settings/test/behavior_id", &invalid_id,
+                                 sizeof(invalid_id)) == 0);
+    TEST_CHECK(settings_load_subtree("custom_settings") == 0);
+    TEST_CHECK(expect_behavior_value(binding, expected) == 0);
+    TEST_CHECK(expect_int_value(id, stored_id) == 0);
+    const uint8_t oversized_id[] = {5, 0, 0, 0, 1};
+    TEST_CHECK(settings_save_one("custom_settings/test/behavior_id", oversized_id,
+                                 sizeof(oversized_id)) == 0);
+    TEST_CHECK(settings_load_subtree("custom_settings") == 0);
+    TEST_CHECK(expect_int_value(id, stored_id) == 0);
+    TEST_CHECK(zmk_custom_setting_reset(binding) == 0);
+    TEST_CHECK(zmk_custom_setting_reset(id) == 0);
+    LOG_INF("PASS: custom_settings_restore_before_behavior_commit");
+    return 0;
+}
+#endif
+
 static int test_behavior_value_type(void) {
     const struct zmk_custom_setting *setting = zmk_custom_setting_find("test", "behavior_value");
     if (!setting) {
@@ -2601,18 +2885,19 @@ static int test_large_value_pool(void) {
         return ret;
     }
 
-    char string_readback[TEST_POOLED_STRING_MAX_SIZE];
+    /* read_into copies only payload bytes. Check the terminator in the pool. */
+    char string_readback[5];
     out_size = 0;
     ret = zmk_custom_setting_read_into(&test_pooled_c, string_readback, sizeof(string_readback),
                                        &out_size, NULL);
     if (ret < 0 || out_size != 5 || memcmp(string_readback, "hello", 5) != 0 ||
-        string_readback[5] != '\0') {
+        !test_pooled_c.state->blob.data || test_pooled_c.state->blob.data[5] != '\0') {
         LOG_ERR("Pool STRING member C corrupted across compaction: ret=%d size=%u", ret,
                 (unsigned)out_size);
         return -EINVAL;
     }
 
-    LOG_INF("PASS: custom_settings_pool_string_member value=%s", string_readback);
+    LOG_INF("PASS: custom_settings_pool_string_member value=hello");
 
     /* Leave a clean slate (every pooled test member released) for anything
      * that runs after this test. */
@@ -2655,6 +2940,13 @@ static int test_keyspace_large_value(void) {
      * and pool_ensure_region() carves one on this write. */
     uint8_t payload[TEST_KEYSPACE_LARGE_MAX_SIZE];
     fill_pool_test_pattern(payload, sizeof(payload), 5);
+    /* The key prefix must not reduce the usable payload capacity. */
+    struct zmk_custom_setting_value full;
+    TEST_CHECK(zmk_custom_setting_write_bytes(created, payload, sizeof(full.bytes_value),
+                                              ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY) == 0);
+    TEST_CHECK(zmk_custom_setting_read(created, &full) == 0);
+    TEST_CHECK(full.size == sizeof(full.bytes_value));
+    TEST_CHECK(memcmp(full.bytes_value, payload, full.size) == 0);
     ret = zmk_custom_setting_write_bytes(created, payload, sizeof(payload),
                                          ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST);
     if (ret < 0) {
@@ -2834,6 +3126,21 @@ static int custom_settings_test_init(void) {
         return ret;
     }
 
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCAL_ID_TYPE_SETTINGS_TABLE)
+    ret = test_binding_array_storage();
+    if (ret < 0) {
+        return ret;
+    }
+    ret = test_keyspace_record_validation();
+    if (ret < 0) {
+        return ret;
+    }
+    ret = test_behavior_before_commit();
+    if (ret < 0) {
+        return ret;
+    }
+#endif
+
     ret = test_constraint_validation();
     if (ret < 0) {
         return ret;
@@ -2860,6 +3167,11 @@ static int custom_settings_test_init(void) {
     }
 
     ret = test_array_insert_remove();
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = test_array_slot_types();
     if (ret < 0) {
         return ret;
     }

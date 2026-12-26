@@ -1,5 +1,8 @@
 cormoran_custom_settings, Security: Unsecured
 test, Security: Unsecured
+PASS: custom_settings_binding_records lengths=2,6,10
+PASS: custom_settings_keyspace_record_validation
+PASS: custom_settings_restore_before_behavior_commit
 PASS: custom_settings_validate_hid_usage
 PASS: custom_settings_validate_layer_id
 PASS: custom_settings_validate_behavior_id
@@ -26,7 +29,9 @@ PASS: custom_settings_insert_at_end array={1,99,77}
 PASS: custom_settings_insert_at_out_of_range
 PASS: custom_settings_remove_at_middle array={1,77} removed=99
 PASS: custom_settings_remove_at_out_of_range
+PASS: custom_settings_array_slots bool string bytes
 PASS: custom_settings_array_storage_backward_compat size=2 values={11,22}
+PASS: custom_settings_array_shift_discard empty_scope
 PASS: custom_settings_view_api int=42 bytes=05060708
 PASS: custom_settings_temporary_rollback scalar=10
 PASS: custom_settings_temporary_oversized size=33
@@ -60,6 +65,7 @@ PASS: custom_settings_reset_keyspace_deletes_entry key=macro/reset
 PASS: custom_settings_reset_all callbacks=2 value=10
 PASS: custom_settings_public_suppress suppressed=0 after=1
 PASS: custom_settings_rpc_suppresses_notification nonrpc=1 rpc=0
+PASS: custom_settings_metadata_wire range options labels layer behavior
 PASS: custom_settings_notification_reencode_regression int32=63 string=relay-p4
 PASS: custom_settings_request_decode_regression write=callback-ok create=4 bytes
 PASS: custom_settings_large_chunked_rpc size=200

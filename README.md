@@ -840,7 +840,33 @@ re-raise it, and in a build without `CONFIG_SETTINGS` (nothing ever calls
 saved, discarded, or reset (see `enum zmk_custom_setting_changed_kind`); its
 `setting`/`kind`/`source` fields identify what changed.
 
+### Upgrading firmware
+
+Keep your registration macros, defaults and Studio client. The protobuf schema
+and flash keys are unchanged. Arrays still use `key/_size` and `key/index`,
+and behavior bindings still use 2, 6 or 10 bytes according to the parameters.
+Use the public array accessors instead of indexing `array_state->values`
+directly. Its internal layout now depends on the element type.
+
+With `CONFIG_ZMK_BEHAVIOR_LOCAL_ID_TYPE_SETTINGS_TABLE=y`, the behavior
+table may still be incomplete while settings load. Stored bindings and
+`BEHAVIOR_ID` values retain their numeric IDs. Resolve them after
+`settings_load()` completes and handle an unknown ID if a firmware update
+removed that behavior. Writes through the API and Studio still validate
+the ID and any binding parameters.
+
 ### Memory Notes
+
+Studio encodes constraints and options one at a time. A split central
+forwards metadata within the existing relay frame size. The maximum counts
+remain eight constraints and eight options per constraint.
+
+Each array reserves one slot per element up to its configured maximum.
+On ARM32, a BOOL slot takes 1 byte, INT32 takes 4 and BEHAVIOR takes 12.
+A 56-element BEHAVIOR array uses 672 bytes for values, down from 4,256
+at the default 64-byte value limit. The two bookkeeping flags per slot
+are unchanged. BYTES and STRING arrays retain their full value buffers.
+
 
 A setting's registration descriptor (identity, type, permissions,
 constraints, default pointer) is `const` and lives in flash; the only RAM a
