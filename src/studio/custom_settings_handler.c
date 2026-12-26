@@ -21,6 +21,7 @@
 #include <cormoran/zmk/custom_settings/custom_settings_relay.pb.h>
 #include <zmk/workqueue.h>
 #include "custom_settings_metadata.h"
+#include "../custom_settings_internal.h"
 #if IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_STUDIO_RPC) && IS_ENABLED(CONFIG_ZMK_STUDIO_RPC)
 #include <zmk/studio/core.h>
 #include <zmk/studio/custom.h>
@@ -218,21 +219,12 @@ static const char *setting_scope_key_prefix(const struct zmk_custom_settings_set
     return scope->has_key_prefix ? scope->key_prefix : NULL;
 }
 
-static size_t bounded_strlen(const char *str, size_t max_len) {
-    size_t len = 0;
-    while (len < max_len && str[len] != '\0') {
-        len++;
-    }
-
-    return len;
-}
-
 static void copy_string(char *dest, size_t dest_size, const char *src) {
     if (dest_size == 0) {
         return;
     }
 
-    size_t len = MIN(bounded_strlen(src, dest_size - 1), dest_size - 1);
+    size_t len = bounded_strlen(src, dest_size - 1);
     memcpy(dest, src, len);
     dest[len] = '\0';
 }
@@ -2677,6 +2669,9 @@ static bool relay_request_arm_wire_precallback(pb_istream_t *stream, const pb_fi
 
 static int process_relay_request(const struct zmk_custom_settings_relay_request *req,
                                  cormoran_zmk_custom_settings_Response *resp) {
+    if (req->payload_size > sizeof(req->payload)) {
+        return -EMSGSIZE;
+    }
     k_mutex_lock(&relay_request_decode_lock, K_FOREVER);
 
     cormoran_zmk_custom_settings_RelayRequest *decoded_req = &relay_request_decode_buffer;
@@ -3744,12 +3739,21 @@ static int test_metadata_wire_format(void) {
         {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 1},
         {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 2},
     };
-    static const char *const labels[] = {"A", "B"};
+    static const char *const labels[] = {"abcdefghijklmnopqrstuvwxyz12345truncated", NULL};
+    static const struct zmk_custom_setting_value invalid[] = {
+        {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 1},
+        {.type = 0},
+        {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES,
+         .size = CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE + 1},
+    };
     static const struct zmk_custom_setting_constraint constraints[] = {
         {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_NONE},
         {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_RANGE,
          .range = {.min = {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 1},
                    .max = {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 2}}},
+        /* Neither invalid list should emit a tag or prevent later constraints. */
+        {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_OPTIONS, .options = {invalid, NULL, 2}},
+        {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_OPTIONS, .options = {&invalid[2], NULL, 1}},
         {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_OPTIONS, .options = {values, labels, 2}},
         {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_LAYER_ID},
         {.type = ZMK_CUSTOM_SETTING_CONSTRAINT_BEHAVIOR_ID},
@@ -3759,10 +3763,13 @@ static int test_metadata_wire_format(void) {
         .constraints_count = ARRAY_SIZE(constraints),
     };
     static const uint8_t expected[] = {
-        0x22, 10, 0x0a, 8,    0x0a, 2,   0x10, 1, 0x12, 2, 0x10, 2, /* range */
-        0x22, 16, 0x12, 14,   0x0a, 2,   0x10, 1, 0x0a, 2, 0x10, 2, /* options */
-        0x12, 1,  'A',  0x12, 1,    'B', 0x22, 2, 0x22, 0,          /* layer */
-        0x22, 2,  0x2a, 0,                                          /* behavior */
+        0x22, 10,  0x0a, 8,   0x0a, 2,   0x10, 1,   0x12, 2,    0x10, 2, /* range */
+        0x22, 45,  0x12, 43,  0x0a, 2,   0x10, 1,   0x0a, 2,    0x10, 2, /* options */
+        0x12, 31,  'a',  'b', 'c',  'd', 'e',  'f', 'g',  'h',  'i',  'j',
+        'k',  'l', 'm',  'n', 'o',  'p', 'q',  'r', 's',  't',  'u',  'v',
+        'w',  'x', 'y',  'z', '1',  '2', '3',  '4', '5',  0x12, 0, /* truncated and empty labels */
+        0x22, 2,   0x22, 0,                                        /* layer */
+        0x22, 2,   0x2a, 0,                                        /* behavior */
     };
     struct constraint_list list;
     cormoran_zmk_custom_settings_SettingMeta meta;
@@ -4318,6 +4325,16 @@ static int custom_settings_split_peripheral_relay_test_init(void) {
         cormoran_zmk_custom_settings_SettingWriteMode_SETTING_WRITE_MODE_MEMORY;
 
     cormoran_zmk_custom_settings_Response resp = cormoran_zmk_custom_settings_Response_init_zero;
+#if ZMK_CUSTOM_SETTINGS_RELAY_PAYLOAD_MAX_SIZE < UINT8_MAX
+    const struct zmk_custom_settings_relay_request oversized = {
+        .payload_size = ZMK_CUSTOM_SETTINGS_RELAY_PAYLOAD_MAX_SIZE + 1,
+    };
+    if (process_relay_request(&oversized, &resp) != -EMSGSIZE) {
+        LOG_ERR("Oversized split peripheral relay request was not rejected");
+        return -EINVAL;
+    }
+    LOG_INF("PASS: split_peripheral_relay_reject_oversized");
+#endif
     ret = relay_test_process_request(&request, &resp);
     if (ret < 0) {
         LOG_ERR("Split peripheral relay request failed: %d", ret);

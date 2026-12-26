@@ -192,17 +192,15 @@ void keyspace_release_slot_for_setting_locked(struct zmk_custom_setting_keyspace
     keyspace_release_slot_locked(keyspace, (uint32_t)(slot - keyspace->slots));
 }
 
-/* Validate a PAYLOAD (not a slot's opaque blob) against keyspace->value_type/
- * constraints/max_size - shared by zmk_custom_setting_keyspace_create and
- * zmk_custom_setting_write's keyspace branch. */
-int keyspace_validate_payload(const struct zmk_custom_setting_keyspace *keyspace,
-                              const struct zmk_custom_setting_value *value) {
+static int validate_payload(const struct zmk_custom_setting_keyspace *keyspace,
+                            const struct zmk_custom_setting_value *value,
+                            enum validation_source source) {
     struct zmk_custom_setting payload_shape = {
         .value_type = keyspace->value_type,
         .constraints = keyspace->constraints,
         .constraints_count = keyspace->constraints_count,
     };
-    int ret = zmk_custom_setting_validate(&payload_shape, value);
+    int ret = validate_value(&payload_shape, value, source);
     if (ret < 0) {
         return ret;
     }
@@ -215,6 +213,33 @@ int keyspace_validate_payload(const struct zmk_custom_setting_keyspace *keyspace
     }
 
     return 0;
+}
+
+int keyspace_validate_payload(const struct zmk_custom_setting_keyspace *keyspace,
+                              const struct zmk_custom_setting_value *value) {
+    return validate_payload(keyspace, value, RUNTIME_WRITE);
+}
+
+/* Validate the embedded key and typed payload before allocating a slot or
+ * replacing a live entry. Large blobs use the same size-only path as ordinary
+ * large settings. */
+int keyspace_validate_record(const struct zmk_custom_setting_keyspace *keyspace,
+                             const uint8_t *data, size_t len) {
+    const uint8_t *nul = memchr(data, '\0', MIN(len, keyspace->max_key_len));
+    if (!nul || nul == data || !keyspace_key_matches_prefix(keyspace, (const char *)data)) {
+        return -EINVAL;
+    }
+    const uint8_t *payload = nul + 1;
+    size_t size = len - (payload - data);
+    if ((keyspace->value_type == ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES ||
+         keyspace->value_type == ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING) &&
+        size > CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE) {
+        return size <= keyspace->max_size ? 0 : -EMSGSIZE;
+    }
+
+    struct zmk_custom_setting_value value = {0};
+    int ret = value_from_raw(&value, keyspace->value_type, payload, size);
+    return ret < 0 ? ret : validate_payload(keyspace, &value, STORED_RECORD);
 }
 
 /* Scratch buffer for assembling a keyspace slot's `[user_key\0][payload]`
@@ -296,70 +321,72 @@ int keyspace_write_raw_payload(const struct zmk_custom_setting *setting, const v
     return keyspace_write_raw_payload_with_key(setting, NULL, data, size, mode);
 }
 
-/* Decode a live keyspace slot's blob into its PRESENTED payload value (typed
- * per keyspace->value_type), respecting a temporary override the same way
- * effective_value() does for any other setting: the full blob is materialized
- * once via effective_value(), then the key prefix is stripped. Returns
- * -EMSGSIZE if the blob itself does not fit the fixed carrier (large payload);
- * callers then fall back to the keyspace-aware large-bytes path. */
-int keyspace_read_payload(const struct zmk_custom_setting *setting,
-                          struct zmk_custom_setting_value *out_value) {
-    struct zmk_custom_setting_value blob_value;
-
-    k_mutex_lock(&custom_settings_lock, K_FOREVER);
-    const struct zmk_custom_setting_value *effective = effective_value(setting);
-    if (!effective) {
-        k_mutex_unlock(&custom_settings_lock);
-        return -EMSGSIZE;
+/* The key and payload share a pool allocation. Only the payload needs
+ * to fit the API carrier. Borrow the blob while holding the lock. */
+static int read_payload_locked(const struct zmk_custom_setting *setting,
+                               struct zmk_custom_setting_value *out_value) {
+    const uint8_t *data = setting->state->blob.data;
+    size_t len = setting->state->blob.size;
+    if (setting_temporary_active(setting)) {
+        const struct zmk_custom_setting_value *temporary = effective_value(setting);
+        if (!temporary) {
+            return -EMSGSIZE;
+        }
+        data = temporary->bytes_value;
+        len = temporary->size;
     }
-    copy_value(&blob_value, effective);
-    k_mutex_unlock(&custom_settings_lock);
-
-    const uint8_t *nul = memchr(blob_value.bytes_value, '\0', blob_value.size);
-    size_t key_len = nul ? (size_t)(nul - blob_value.bytes_value) : blob_value.size;
-    const uint8_t *payload =
-        blob_value.size > key_len ? &blob_value.bytes_value[key_len + 1] : blob_value.bytes_value;
-    size_t payload_len = blob_value.size > key_len ? blob_value.size - key_len - 1 : 0;
-
-    value_from_raw(out_value, setting->_keyspace->value_type, payload, payload_len);
-    return 0;
+    const uint8_t *nul = data ? memchr(data, '\0', len) : NULL;
+    if (!nul) {
+        return -EINVAL;
+    }
+    const uint8_t *payload = nul + 1;
+    return value_from_raw(out_value, setting->_keyspace->value_type, payload,
+                          len - (payload - data));
 }
 
-/* Keyspace counterpart of zmk_custom_setting_read_into: strips the key
- * prefix from either the raw large-store payload (any size) or the
- * carrier-sized/temporary-override path (via keyspace_read_payload +
- * read_into_visitor, reusing a normal setting's read_into conversion). */
+int keyspace_read_payload(const struct zmk_custom_setting *setting,
+                          struct zmk_custom_setting_value *out_value) {
+    k_mutex_lock(&custom_settings_lock, K_FOREVER);
+    int ret = read_payload_locked(setting, out_value);
+    k_mutex_unlock(&custom_settings_lock);
+    return ret;
+}
+
 int keyspace_read_into(const struct zmk_custom_setting *setting, void *buf, size_t capacity,
                        size_t *out_size, enum zmk_custom_setting_value_type *out_type) {
-    const struct zmk_custom_setting_keyspace *keyspace = setting->_keyspace;
-
+    const enum zmk_custom_setting_value_type type = setting->_keyspace->value_type;
+    /* Only BYTES and STRING can be copied verbatim. In particular a
+     * 2/6/10-byte BEHAVIOR record must be decoded into its native struct. */
     k_mutex_lock(&custom_settings_lock, K_FOREVER);
-    if (setting_uses_blob_store(setting) && !setting_temporary_active(setting) &&
-        setting->state->blob.size > CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE) {
+    if ((type == ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES ||
+         type == ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING) &&
+        !setting_temporary_active(setting)) {
         const struct zmk_custom_setting_state *state = setting->state;
-        size_t key_len = keyspace_blob_key_len_locked(setting);
-        size_t payload_size = state->blob.size > key_len ? state->blob.size - key_len - 1 : 0;
-        int ret = 0;
-        if (payload_size > capacity) {
-            ret = -EMSGSIZE;
-        } else {
-            if (payload_size > 0) {
-                memcpy(buf, state->blob.data + key_len + 1, payload_size);
-            }
-            if (out_size) {
-                *out_size = payload_size;
-            }
-            if (out_type) {
-                *out_type = keyspace->value_type;
-            }
+        size_t offset = keyspace_blob_key_len_locked(setting) + 1;
+        if (offset > state->blob.size) {
+            k_mutex_unlock(&custom_settings_lock);
+            return -EINVAL;
+        }
+        size_t size = state->blob.size - offset;
+        if (size > capacity) {
+            k_mutex_unlock(&custom_settings_lock);
+            return -EMSGSIZE;
+        }
+        if (size) {
+            memcpy(buf, state->blob.data + offset, size);
+        }
+        if (out_size) {
+            *out_size = size;
+        }
+        if (out_type) {
+            *out_type = type;
         }
         k_mutex_unlock(&custom_settings_lock);
-        return ret;
+        return 0;
     }
-    k_mutex_unlock(&custom_settings_lock);
-
     struct zmk_custom_setting_value value;
-    int ret = keyspace_read_payload(setting, &value);
+    int ret = read_payload_locked(setting, &value);
+    k_mutex_unlock(&custom_settings_lock);
     if (ret < 0) {
         return ret;
     }
@@ -511,7 +538,11 @@ bool keyspace_parse_ordinal_name(const struct zmk_custom_setting_keyspace *keysp
         if (*p < '0' || *p > '9') {
             return false;
         }
-        value = value * 10 + (uint32_t)(*p - '0');
+        uint32_t digit = (uint32_t)(*p - '0');
+        if (value > (UINT32_MAX - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
     }
 
     *out_index = value;

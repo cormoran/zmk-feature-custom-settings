@@ -178,9 +178,8 @@ struct zmk_custom_setting_constraint {
 struct zmk_custom_setting_array_state {
     /* Private contiguous slots. Use the element API to read or write one. */
     uint8_t *values;
-    /* True if `values[i]`/`dirty[i]`/`has_persistent[i]` has ever been
-     * written to (memory or persisted) since the last reset - lets save/
-     * discard/reset operate in O(active count) without walking a registry. */
+    /* Dirty tracks edits in RAM. Persisted records stay at their flash
+     * indices even when an insertion or removal moves values in RAM. */
     bool *dirty;
     bool *has_persistent;
     uint32_t max_size;

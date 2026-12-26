@@ -82,12 +82,6 @@ void array_load_locked(const struct zmk_custom_setting *view,
 const struct zmk_custom_setting_value *
 memory_value_locked(const struct zmk_custom_setting *setting);
 
-/* Acquire the shared "index view" for one (array descriptor, index) pair -
- * see the struct zmk_custom_setting_array_view_slot doc in
- * custom_settings_array.c. Caller holds custom_settings_lock. */
-struct zmk_custom_setting *array_view_acquire(const struct zmk_custom_setting *array_descriptor,
-                                              uint32_t index);
-
 /* Per-array-element dirty/has-persistent flag storage (array_state->dirty[]/
  * has_persistent[]), the array counterpart of the scalar
  * ZMK_CUSTOM_SETTING_STATE_DIRTY/HAS_PERSISTENT flags. Caller holds
@@ -95,26 +89,14 @@ struct zmk_custom_setting *array_view_acquire(const struct zmk_custom_setting *a
 bool *array_dirty_slot(const struct zmk_custom_setting *setting);
 bool *array_has_persistent_slot(const struct zmk_custom_setting *setting);
 
-/* Set an array's active (in-memory) / persisted length, clearing any
- * temporary override past the new size. Caller holds custom_settings_lock. */
-void set_array_memory_size_locked(const struct zmk_custom_setting *array_element,
-                                  uint32_t array_size);
-void set_array_persistent_size_locked(const struct zmk_custom_setting *array_element,
-                                      uint32_t array_size);
-
-/* Settings-subtree name of an array's "_size" marker record. */
-int array_size_storage_name(const struct zmk_custom_setting *setting, char *name, size_t name_size);
-
 /* Persist an array setting: every active element plus the "_size" marker,
  * then delete any now-inactive elements' records. Caller holds
  * custom_settings_lock. */
 int save_array_locked(const struct zmk_custom_setting *array_descriptor);
 
-/* Discard/reset one array element view's in-memory value, the array
- * counterparts of the scalar zmk_custom_setting_discard/reset bodies.
- * Caller holds custom_settings_lock. */
-int discard_array_element_locked(struct zmk_custom_setting *view);
-int reset_array_element_locked(struct zmk_custom_setting *view);
+/* A non-NULL scope_count requests per-element counts and events. */
+int apply_array_operation(const struct zmk_custom_setting *setting,
+                          enum zmk_custom_setting_changed_kind kind, uint32_t *scope_count);
 
 /* Apply a loaded "_size" record's raw payload to an array's persistent/
  * memory size. Caller holds custom_settings_lock. */
@@ -155,6 +137,17 @@ int keyspace_read_payload(const struct zmk_custom_setting *setting,
  * temporary-override path. Caller does NOT hold custom_settings_lock. */
 int keyspace_read_into(const struct zmk_custom_setting *setting, void *buf, size_t capacity,
                        size_t *out_size, enum zmk_custom_setting_value_type *out_type);
+
+/* The settings-backed behavior table is populated in the same load pass
+ * and completed at commit. A stored ID may not resolve yet. Only defer
+ * lookup and binding metadata checks, never structural or range checks. */
+enum validation_source { RUNTIME_WRITE, STORED_RECORD };
+
+int validate_value(const struct zmk_custom_setting *setting,
+                   const struct zmk_custom_setting_value *value, enum validation_source source);
+
+int keyspace_validate_record(const struct zmk_custom_setting_keyspace *keyspace,
+                             const uint8_t *data, size_t len);
 
 /* Validate a PAYLOAD (not a slot's opaque blob) against keyspace->value_type/
  * constraints/max_size. */
@@ -317,8 +310,8 @@ void raise_setting_changed(const struct zmk_custom_setting *setting,
 /* Decode `size` raw bytes of `type` into `dest`. Non-static: needed by
  * custom_settings_keyspace.c's keyspace_read_payload to decode a slot's
  * payload once the key prefix has been stripped. */
-void value_from_raw(struct zmk_custom_setting_value *dest, enum zmk_custom_setting_value_type type,
-                    const void *data, size_t size);
+int value_from_raw(struct zmk_custom_setting_value *dest, enum zmk_custom_setting_value_type type,
+                   const void *data, size_t size);
 
 /* Keyspace-agnostic "write this exact raw payload as the setting's stored
  * value" primitive (validated small-carrier path, or - for a value exceeding

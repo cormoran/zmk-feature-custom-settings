@@ -21,14 +21,11 @@ config ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE
     default 64
     range 1 64 if ZMK_CUSTOM_SETTINGS_PROTOBUF
     help
-      Size of the struct zmk_custom_setting_value API exchange carrier
-      (stack-allocated by zmk_custom_setting_read/write callers and used by
-      the array feature's element storage) and the single-frame RPC value
-      bound: the largest value an incoming single-frame write can carry.
-      Since simplification P4 this does NOT size any per-setting storage -
-      a BYTES/STRING setting's value lives in an exact-size buffer or pool
-      region, and scalars store inline in a small per-setting state block.
-      It is pinned to 64 while the protobuf schema is enabled. Settings
+      Maximum BYTES or STRING payload in the API value carrier and
+      single-frame writes (1 to 64 bytes when protobuf is enabled).
+      This also sizes BYTES and STRING array slots. Fixed-width array
+      slots store only their declared value. Standalone BYTES and STRING
+      settings use dedicated buffers or pooled storage. Settings
       that need to store a larger value register with an explicit larger
       max_size via ZMK_CUSTOM_SETTING_DEFINE_SIZED/_POOLED; a larger value
       is written over the chunked WriteValueChunk RPC and read via the

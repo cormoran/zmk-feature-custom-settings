@@ -8,6 +8,7 @@
 #include <string.h>
 #include <pb_encode.h>
 #include "custom_settings_metadata.h"
+#include "../custom_settings_internal.h"
 
 /* Match the original nanopb max_count and max_size (including NUL). */
 #define MAX_CONSTRAINTS 8
@@ -32,10 +33,11 @@ int custom_settings_scalar_to_proto(const struct zmk_custom_setting_value *src,
     switch (src->type) {
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES:
         dest->which_value_type = cormoran_zmk_custom_settings_SettingScalarValue_bytes_value_tag;
-        dest->value_type.bytes_value.size = src->size;
-        if (src->size > sizeof(dest->value_type.bytes_value.bytes)) {
+        if (src->size > sizeof(src->bytes_value) ||
+            src->size > sizeof(dest->value_type.bytes_value.bytes)) {
             return -EMSGSIZE;
         }
+        dest->value_type.bytes_value.size = src->size;
         memcpy(dest->value_type.bytes_value.bytes, src->bytes_value, src->size);
         return 0;
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32:
@@ -83,7 +85,7 @@ static bool encode_labels(pb_ostream_t *stream, const pb_field_t *field, void *c
         label = label ? label : "";
         if (!pb_encode_tag_for_field(stream, field) ||
             !pb_encode_string(stream, (const pb_byte_t *)label,
-                              MIN(strlen(label), MAX_LABEL_BYTES))) {
+                              bounded_strlen(label, MAX_LABEL_BYTES))) {
             return false;
         }
     }
@@ -110,6 +112,18 @@ static int constraint_to_proto(const struct zmk_custom_setting_constraint *src,
         return custom_settings_scalar_to_proto(&src->range.max, &dest->constraint_type.range.max);
     }
     case ZMK_CUSTOM_SETTING_CONSTRAINT_OPTIONS:
+        /* The legacy encoder skipped an entire invalid constraint. Once its
+         * tag is written, failing a callback would abort the whole response. */
+        if (src->options.count && !src->options.values) {
+            return -EINVAL;
+        }
+        for (size_t i = 0; i < MIN(src->options.count, MAX_OPTIONS); i++) {
+            cormoran_zmk_custom_settings_SettingScalarValue value;
+            int ret = custom_settings_scalar_to_proto(&src->options.values[i], &value);
+            if (ret < 0) {
+                return ret;
+            }
+        }
         dest->which_constraint_type = cormoran_zmk_custom_settings_SettingConstraint_options_tag;
         dest->constraint_type.options.values =
             (pb_callback_t){.funcs.encode = encode_values, .arg = (void *)&src->options};

@@ -322,30 +322,41 @@ static int decode_behavior_value(const uint8_t *data, size_t size,
  * temp_scratch_value above for the same pattern). */
 static uint8_t behavior_encode_scratch[BEHAVIOR_VALUE_ENCODED_MAX_SIZE];
 
-void value_from_raw(struct zmk_custom_setting_value *dest, enum zmk_custom_setting_value_type type,
-                    const void *data, size_t size) {
+int value_from_raw(struct zmk_custom_setting_value *dest, enum zmk_custom_setting_value_type type,
+                   const void *data, size_t size) {
     dest->type = type;
     switch (type) {
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES:
+        if (size > sizeof(dest->bytes_value)) {
+            return -EMSGSIZE;
+        }
         dest->size = size;
         memcpy(dest->bytes_value, data, size);
-        break;
+        return 0;
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING:
+        if (size >= sizeof(dest->string_value)) {
+            return -EMSGSIZE;
+        }
         memcpy(dest->string_value, data, size);
         dest->string_value[size] = '\0';
         dest->size = size;
-        break;
+        return 0;
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32:
-        memcpy(&dest->int32_value, data, sizeof(dest->int32_value));
-        break;
+        if (size != sizeof(dest->int32_value)) {
+            return -EINVAL;
+        }
+        memcpy(&dest->int32_value, data, size);
+        return 0;
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL:
-        memcpy(&dest->bool_value, data, sizeof(dest->bool_value));
-        break;
+        if (size != sizeof(dest->bool_value) || *(const uint8_t *)data > 1) {
+            return -EINVAL;
+        }
+        dest->bool_value = *(const uint8_t *)data != 0;
+        return 0;
     case ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR:
-        decode_behavior_value(data, size, &dest->behavior_value);
-        break;
+        return decode_behavior_value(data, size, &dest->behavior_value);
     default:
-        break;
+        return -EINVAL;
     }
 }
 
@@ -455,16 +466,11 @@ memory_value_locked(const struct zmk_custom_setting *setting) {
     const struct zmk_custom_setting_state *state = setting->state;
 
     if (setting_uses_blob_store(setting)) {
-        if (state->blob.size > CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE) {
-            return NULL;
-        }
-        /* A pooled setting with no region yet (blob.data == NULL) holds an
-         * empty value - value_from_raw must not be handed a NULL source
-         * pointer even for a zero-length copy. */
-        value_from_raw(&effective_scratch_value, setting->value_type,
-                       state->blob.data != NULL ? state->blob.data : (const uint8_t *)"",
-                       state->blob.size);
-        return &effective_scratch_value;
+        /* A pooled setting without a region represents an empty value. */
+        const uint8_t *data = state->blob.data ? state->blob.data : (const uint8_t *)"";
+        int ret =
+            value_from_raw(&effective_scratch_value, setting->value_type, data, state->blob.size);
+        return ret == 0 ? &effective_scratch_value : NULL;
     }
 
     effective_scratch_value = (struct zmk_custom_setting_value){.type = setting->value_type};
@@ -493,8 +499,8 @@ memory_value_locked(const struct zmk_custom_setting *setting) {
 const struct zmk_custom_setting_value *effective_value(const struct zmk_custom_setting *setting) {
     if (setting_temporary_active(setting) && setting->state->temp_slot >= 0) {
         const struct zmk_custom_settings_temp_slot *slot = &temp_slots[setting->state->temp_slot];
-        value_from_raw(&temp_scratch_value, slot->type, slot->data, slot->size);
-        return &temp_scratch_value;
+        int ret = value_from_raw(&temp_scratch_value, slot->type, slot->data, slot->size);
+        return ret == 0 ? &temp_scratch_value : NULL;
     }
 
     return memory_value_locked(setting);
@@ -586,10 +592,8 @@ const char *zmk_custom_setting_public_key(const struct zmk_custom_setting *setti
 
 /* The settings-backed behavior table is populated in the same load pass
  * and completed at commit. A stored ID may not resolve yet. Only defer
- * lookup and binding metadata checks, never structural or range checks. */
-enum validation_source { RUNTIME_WRITE, STORED_RECORD };
-
-/* BEHAVIOR_ID constraints only require a known ID. A full BEHAVIOR
+ * lookup and binding metadata checks, never structural or range checks.
+ * BEHAVIOR_ID constraints only require a known ID. A full BEHAVIOR
  * additionally has parameters to check against ZMK's binding metadata. */
 static int validate_behavior(uint32_t id, const struct zmk_custom_setting_behavior_value *behavior,
                              enum validation_source source) {
@@ -728,9 +732,8 @@ static int validate_behavior_id_constraint(const struct zmk_custom_setting_value
     return validate_behavior(behavior_id, NULL, source);
 }
 
-static int validate_value(const struct zmk_custom_setting *setting,
-                          const struct zmk_custom_setting_value *value,
-                          enum validation_source source) {
+int validate_value(const struct zmk_custom_setting *setting,
+                   const struct zmk_custom_setting_value *value, enum validation_source source) {
     if (!setting || !value) {
         return -EINVAL;
     }
@@ -1260,12 +1263,13 @@ int zmk_custom_setting_write_by_key(const char *custom_subsystem_id, const char 
     return zmk_custom_setting_write(setting, value, mode);
 }
 
-int zmk_custom_setting_save(const struct zmk_custom_setting *const_setting) {
-    if (!const_setting) {
+int zmk_custom_setting_save(const struct zmk_custom_setting *setting) {
+    if (!setting) {
         return -EINVAL;
     }
-
-    struct zmk_custom_setting *setting = (struct zmk_custom_setting *)const_setting;
+    if (zmk_custom_setting_is_array(setting)) {
+        return apply_array_operation(setting, ZMK_CUSTOM_SETTING_CHANGED_SAVED, NULL);
+    }
 
     k_mutex_lock(&custom_settings_lock, K_FOREVER);
     clear_temporary_locked(setting);
@@ -1279,37 +1283,15 @@ int zmk_custom_setting_save(const struct zmk_custom_setting *const_setting) {
     return ret;
 }
 
-int zmk_custom_setting_discard(const struct zmk_custom_setting *const_setting) {
-    if (!const_setting) {
+int zmk_custom_setting_discard(const struct zmk_custom_setting *setting) {
+    if (!setting) {
         return -EINVAL;
     }
-
-    struct zmk_custom_setting *setting = (struct zmk_custom_setting *)const_setting;
-
-    k_mutex_lock(&custom_settings_lock, K_FOREVER);
-
     if (zmk_custom_setting_is_array(setting)) {
-        /* Called directly on the array descriptor (array_index ==
-         * ZMK_CUSTOM_SETTING_ARRAY_NONE): discard every element up to the
-         * (about to be restored) persistent size. Called on a single
-         * element view (from apply_scope's per-active-element expansion):
-         * discard just that element. */
-        if (setting->array_index == ZMK_CUSTOM_SETTING_ARRAY_NONE) {
-            struct zmk_custom_setting_array_state *array_state = setting->array_state;
-            uint32_t restore_size = array_state->persistent_size;
-            for (uint32_t index = 0; index < restore_size; index++) {
-                struct zmk_custom_setting *view = array_view_acquire(setting, index);
-                discard_array_element_locked(view);
-            }
-            set_array_memory_size_locked(setting, restore_size);
-        } else {
-            discard_array_element_locked(setting);
-        }
-        k_mutex_unlock(&custom_settings_lock);
-        raise_setting_changed(setting, ZMK_CUSTOM_SETTING_CHANGED_DISCARDED);
-        return 0;
+        return apply_array_operation(setting, ZMK_CUSTOM_SETTING_CHANGED_DISCARDED, NULL);
     }
 
+    k_mutex_lock(&custom_settings_lock, K_FOREVER);
     if (setting_has_persistent_value(setting)) {
         /* No RAM-resident persistent_value copy is kept; re-read the
          * persisted value from flash straight into the memory store.
@@ -1334,68 +1316,12 @@ int zmk_custom_setting_discard(const struct zmk_custom_setting *const_setting) {
     return 0;
 }
 
-int zmk_custom_setting_reset(const struct zmk_custom_setting *const_setting) {
-    if (!const_setting) {
+int zmk_custom_setting_reset(const struct zmk_custom_setting *setting) {
+    if (!setting) {
         return -EINVAL;
     }
-
-    struct zmk_custom_setting *setting = (struct zmk_custom_setting *)const_setting;
-
     if (zmk_custom_setting_is_array(setting)) {
-        k_mutex_lock(&custom_settings_lock, K_FOREVER);
-        struct zmk_custom_setting_array_state *array_state = setting->array_state;
-        int ret = 0;
-
-        if (setting->array_index == ZMK_CUSTOM_SETTING_ARRAY_NONE) {
-            /* Whole-array reset: restore every element up to the current
-             * active size to its default and erase all persisted state,
-             * including the "_size" marker. */
-            uint32_t reset_size = array_state->size;
-            for (uint32_t index = 0; index < reset_size && ret == 0; index++) {
-                struct zmk_custom_setting *view = array_view_acquire(setting, index);
-                ret = reset_array_element_locked(view);
-            }
-            if (ret == 0) {
-                char size_name[SETTINGS_MAX_NAME_LEN];
-                ret = array_size_storage_name(setting, size_name, sizeof(size_name));
-                if (ret == 0) {
-                    ret = settings_delete(size_name);
-                    if (ret == -ENOENT) {
-                        ret = 0;
-                    }
-                }
-            }
-            if (ret == 0) {
-                set_array_persistent_size_locked(setting, array_state->default_size);
-                set_array_memory_size_locked(setting, array_state->default_size);
-            }
-        } else {
-            /* Single active-element reset, as invoked once per element by
-             * apply_scope. */
-            ret = reset_array_element_locked(setting);
-            if (ret == 0) {
-                char size_name[SETTINGS_MAX_NAME_LEN];
-                int size_ret = array_size_storage_name(setting, size_name, sizeof(size_name));
-                if (size_ret == 0) {
-                    size_ret = settings_delete(size_name);
-                    if (size_ret != 0 && size_ret != -ENOENT) {
-                        ret = size_ret;
-                    }
-                } else {
-                    ret = size_ret;
-                }
-                if (ret == 0) {
-                    set_array_persistent_size_locked(setting, array_state->default_size);
-                    set_array_memory_size_locked(setting, array_state->default_size);
-                }
-            }
-        }
-
-        k_mutex_unlock(&custom_settings_lock);
-        if (ret == 0) {
-            raise_setting_changed(setting, ZMK_CUSTOM_SETTING_CHANGED_RESET);
-        }
-        return ret;
+        return apply_array_operation(setting, ZMK_CUSTOM_SETTING_CHANGED_RESET, NULL);
     }
 
     char name[SETTINGS_MAX_NAME_LEN];
@@ -1463,55 +1389,37 @@ int zmk_custom_setting_rollback_temporary(const struct zmk_custom_setting *const
     return 0;
 }
 
-/* Apply callback to one setting, expanding an array descriptor into one
- * callback invocation per currently-active element (via the index-view
- * mechanism) instead of a single call on the descriptor. Each element
- * contributes its own count to *affected_count - e.g.
- * zmk_custom_settings_reset_scope("test", "array_value", NULL,
- * &affected_count) reports exactly 3 for a 3-element active array, not 1 for
- * "one array descriptor". Internally this means save/discard/reset each run
- * their whole-array bookkeeping update redundantly once per element, which is
- * harmless and still O(active count), not O(full registry). */
-static int apply_scope_to_setting(const struct zmk_custom_setting *setting,
-                                  int (*callback)(const struct zmk_custom_setting *),
-                                  uint32_t *count, int *first_error) {
-    if (zmk_custom_setting_is_array(setting) &&
-        setting->array_index == ZMK_CUSTOM_SETTING_ARRAY_NONE) {
-        k_mutex_lock(&custom_settings_lock, K_FOREVER);
-        uint32_t active_size = setting->array_state->size;
-        k_mutex_unlock(&custom_settings_lock);
-
-        for (uint32_t index = 0; index < active_size; index++) {
-            const struct zmk_custom_setting *view = zmk_custom_setting_find_array_element(
-                setting->custom_subsystem_id, setting->array_key, index);
-            if (!view) {
-                continue;
-            }
-
-            int ret = callback(view);
-            if (ret < 0 && *first_error == 0) {
-                *first_error = ret;
-                continue;
-            }
-            if (ret == 0) {
-                (*count)++;
-            }
+static void apply_scope_to_setting(const struct zmk_custom_setting *setting,
+                                   enum zmk_custom_setting_changed_kind kind, uint32_t *count,
+                                   int *first_error) {
+    int ret;
+    if (zmk_custom_setting_is_array(setting)) {
+        ret = apply_array_operation(setting, kind, count);
+    } else {
+        switch (kind) {
+        case ZMK_CUSTOM_SETTING_CHANGED_SAVED:
+            ret = zmk_custom_setting_save(setting);
+            break;
+        case ZMK_CUSTOM_SETTING_CHANGED_DISCARDED:
+            ret = zmk_custom_setting_discard(setting);
+            break;
+        case ZMK_CUSTOM_SETTING_CHANGED_RESET:
+            ret = zmk_custom_setting_reset(setting);
+            break;
+        default:
+            ret = -EINVAL;
         }
-        return 0;
+        if (ret == 0) {
+            (*count)++;
+        }
     }
-
-    int ret = callback(setting);
     if (ret < 0 && *first_error == 0) {
         *first_error = ret;
-    } else if (ret == 0) {
-        (*count)++;
     }
-    return 0;
 }
 
 static int apply_scope(const char *custom_subsystem_id, const char *key, const char *key_prefix,
-                       uint32_t *affected_count,
-                       int (*callback)(const struct zmk_custom_setting *)) {
+                       uint32_t *affected_count, enum zmk_custom_setting_changed_kind kind) {
     uint32_t count = 0;
     int first_error = 0;
     ZMK_CUSTOM_SETTING_FOREACH(setting) {
@@ -1519,16 +1427,10 @@ static int apply_scope(const char *custom_subsystem_id, const char *key, const c
             continue;
         }
 
-        apply_scope_to_setting(setting, callback, &count, &first_error);
+        apply_scope_to_setting(setting, kind, &count, &first_error);
     }
 
-    /* Keyspace slots are not reachable through ZMK_CUSTOM_SETTING_FOREACH,
-     * so walk every keyspace's live slots explicitly to keep save/discard/
-     * reset scope reaching user-created entries. A slot is never an array, so
-     * no expansion step is needed the way apply_scope_to_setting needs one for
-     * arrays. IS_ENABLED-guarded so a CONFIG_ZMK_CUSTOM_SETTINGS_KEYSPACE=n
-     * build never walks keyspace slot state that only
-     * custom_settings_keyspace.c knows how to keep consistent. */
+    /* Runtime keyspace entries are outside the static registry. */
     if (IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_KEYSPACE)) {
         ZMK_CUSTOM_SETTING_KEYSPACE_FOREACH(keyspace) {
             for (uint32_t i = 0; i < keyspace->max_entries; i++) {
@@ -1545,7 +1447,7 @@ static int apply_scope(const char *custom_subsystem_id, const char *key, const c
                     continue;
                 }
 
-                apply_scope_to_setting(slot_setting, callback, &count, &first_error);
+                apply_scope_to_setting(slot_setting, kind, &count, &first_error);
             }
         }
     }
@@ -1560,19 +1462,19 @@ static int apply_scope(const char *custom_subsystem_id, const char *key, const c
 int zmk_custom_settings_save_scope(const char *custom_subsystem_id, const char *key,
                                    const char *key_prefix, uint32_t *affected_count) {
     return apply_scope(custom_subsystem_id, key, key_prefix, affected_count,
-                       zmk_custom_setting_save);
+                       ZMK_CUSTOM_SETTING_CHANGED_SAVED);
 }
 
 int zmk_custom_settings_discard_scope(const char *custom_subsystem_id, const char *key,
                                       const char *key_prefix, uint32_t *affected_count) {
     return apply_scope(custom_subsystem_id, key, key_prefix, affected_count,
-                       zmk_custom_setting_discard);
+                       ZMK_CUSTOM_SETTING_CHANGED_DISCARDED);
 }
 
 int zmk_custom_settings_reset_scope(const char *custom_subsystem_id, const char *key,
                                     const char *key_prefix, uint32_t *affected_count) {
     return apply_scope(custom_subsystem_id, key, key_prefix, affected_count,
-                       zmk_custom_setting_reset);
+                       ZMK_CUSTOM_SETTING_CHANGED_RESET);
 }
 
 bool zmk_custom_setting_has_unsaved_value(const struct zmk_custom_setting *setting) {
@@ -1583,8 +1485,18 @@ bool zmk_custom_setting_has_unsaved_value(const struct zmk_custom_setting *setti
     k_mutex_lock(&custom_settings_lock, K_FOREVER);
     bool has_unsaved = setting_temporary_active(setting) || setting_is_dirty(setting);
     if (zmk_custom_setting_is_array(setting)) {
-        has_unsaved =
-            has_unsaved || setting->array_state->size != setting->array_state->persistent_size;
+        const struct zmk_custom_setting_array_state *state = setting->array_state;
+        has_unsaved |= state->size != state->persistent_size;
+        if (setting->array_index == ZMK_CUSTOM_SETTING_ARRAY_NONE) {
+            for (uint32_t i = 0; !has_unsaved && i < state->size; i++) {
+                has_unsaved = state->dirty[i];
+            }
+            for (size_t i = 0; !has_unsaved && i < ARRAY_SIZE(temp_slots); i++) {
+                has_unsaved = temp_slots[i].in_use &&
+                              zmk_custom_setting_is_array(temp_slots[i].owner) &&
+                              temp_slots[i].owner->array_state == state;
+            }
+        }
     }
     k_mutex_unlock(&custom_settings_lock);
 
@@ -1947,48 +1859,12 @@ static int value_from_storage(const struct zmk_custom_setting *setting, const vo
         return 0;
     }
 
-    struct zmk_custom_setting_value value = {.type = setting->value_type};
-
-    switch (setting->value_type) {
-    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES:
-        if (len > CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE) {
-            return -EMSGSIZE;
-        }
-        value.size = len;
-        memcpy(value.bytes_value, data, len);
-        break;
-    case ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32:
-        if (len != sizeof(value.int32_value)) {
-            return -EINVAL;
-        }
-        memcpy(&value.int32_value, data, sizeof(value.int32_value));
-        break;
-    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL:
-        if (len != sizeof(value.bool_value)) {
-            return -EINVAL;
-        }
-        memcpy(&value.bool_value, data, sizeof(value.bool_value));
-        break;
-    case ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING:
-        if (len > CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE) {
-            return -EMSGSIZE;
-        }
-        value.size = len;
-        memcpy(value.string_value, data, len);
-        value.string_value[len] = '\0';
-        break;
-    case ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR: {
-        int ret = decode_behavior_value(data, len, &value.behavior_value);
-        if (ret < 0) {
-            return ret;
-        }
-        break;
+    struct zmk_custom_setting_value value = {0};
+    int ret = value_from_raw(&value, setting->value_type, data, len);
+    if (ret < 0) {
+        return ret;
     }
-    default:
-        return -EINVAL;
-    }
-
-    int ret = validate_value(setting, &value, STORED_RECORD);
+    ret = validate_value(setting, &value, STORED_RECORD);
     if (ret < 0) {
         return ret;
     }
@@ -2031,18 +1907,38 @@ size_t keyspace_blob_key_len_locked(const struct zmk_custom_setting *setting) {
     return nul ? (size_t)(nul - state->blob.data) : state->blob.size;
 }
 
-/* The opaque-blob keyspace presentation/lookup layer
- * (zmk_custom_setting_keyspace_create/delete/find,
- * keyspace_read_payload/read_into/write_blob/write_raw_payload/
- * bind_slot_locked/release_slot_locked/parse_ordinal_name, ...) lives in
- * src/custom_settings_keyspace.c (CONFIG_ZMK_CUSTOM_SETTINGS_KEYSPACE, which
- * selects CONFIG_ZMK_CUSTOM_SETTINGS_LARGE_VALUES - a keyspace slot is a
- * pool-backed blob). Core call sites guard their use of it with
- * zmk_custom_setting_keyspace_of() (folds to a compile-time NULL when the
- * feature is off), except zmk_custom_setting_find's keyspace-lookup fallback
- * (no live setting to derive keyspace_of() from - guarded by IS_ENABLED
- * directly) and the settings-load ordinal-name re-bind branch below (same
- * reason). */
+/* Keyspace records use stable ordinal names, even when a user key happens
+ * to look like an ordinal. Bind a fresh slot only after validating the full
+ * record. During discard the slot already owns a live pool allocation. */
+static int restore_keyspace_record_locked(const char *subsystem, const char *name,
+                                          const uint8_t *data, size_t len) {
+    ZMK_CUSTOM_SETTING_KEYSPACE_FOREACH(keyspace) {
+        uint32_t index;
+        if (strcmp(keyspace->custom_subsystem_id, subsystem) != 0 ||
+            !keyspace_parse_ordinal_name(keyspace, name, &index)) {
+            continue;
+        }
+        if (index >= keyspace->max_entries) {
+            LOG_WRN("Dropping out-of-range keyspace record %s/%s", subsystem, name);
+            return -ERANGE;
+        }
+        int ret = keyspace_validate_record(keyspace, data, len);
+        if (ret < 0) {
+            return ret;
+        }
+
+        struct zmk_custom_setting_keyspace_slot *slot = &keyspace->slots[index];
+        bool fresh = !slot->in_use;
+        struct zmk_custom_setting *setting =
+            fresh ? keyspace_bind_slot_locked(keyspace, index) : &slot->setting;
+        ret = value_from_storage(setting, data, len);
+        if (fresh && ret < 0) {
+            keyspace_release_slot_locked(keyspace, index);
+        }
+        return ret;
+    }
+    return -ENOENT;
+}
 
 static int custom_settings_handle_set(const char *name, size_t len, settings_read_cb read_cb,
                                       void *cb_arg) {
@@ -2095,88 +1991,27 @@ static int custom_settings_handle_set(const char *name, size_t len, settings_rea
             custom_subsystem_id, array_key, element_index);
     } else {
         setting = (struct zmk_custom_setting *)zmk_custom_setting_find(custom_subsystem_id, next);
-        if (!setting) {
-            /* `next` may be a keyspace slot's stable ordinal storage name,
-             * "<key_prefix>#<index>" (e.g. "macro/#3"),
-             * for a slot that has not been (re)bound yet this boot - e.g. a
-             * fresh boot loading a value persisted by a CreateSetting RPC in
-             * a previous session, with no application code creating the
-             * entry again. Bind slot `index` directly here (no key needed
-             * yet - it lives inside the blob about to be loaded) and fall
-             * through to apply this record's value to the freshly bound
-             * descriptor exactly like any other setting - this is the
-             * "re-bound during settings load" requirement: no module code
-             * has to run for user-created entries to survive reboot.
-             * IS_ENABLED-guarded (not zmk_custom_setting_keyspace_of, which
-             * needs a live setting - there is none yet here) so a
-             * CONFIG_ZMK_CUSTOM_SETTINGS_KEYSPACE=n build never references
-             * custom_settings_keyspace.c's keyspace_parse_ordinal_name/
-             * keyspace_bind_slot_locked. */
-            if (IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_KEYSPACE)) {
-                k_mutex_lock(&custom_settings_lock, K_FOREVER);
-                ZMK_CUSTOM_SETTING_KEYSPACE_FOREACH(keyspace) {
-                    if (strncmp(keyspace->custom_subsystem_id, custom_subsystem_id,
-                                CONFIG_ZMK_CUSTOM_SETTINGS_CUSTOM_SUBSYSTEM_ID_MAX_LEN) != 0) {
-                        continue;
-                    }
-                    uint32_t index;
-                    if (!keyspace_parse_ordinal_name(keyspace, next, &index)) {
-                        continue;
-                    }
-                    if (index >= keyspace->max_entries) {
-                        LOG_WRN("Custom settings keyspace record %s/%s has out-of-range ordinal "
-                                "index %u (max_entries=%u) - dropping",
-                                custom_subsystem_id, next, index, keyspace->max_entries);
-                        continue;
-                    }
-                    if (keyspace->slots[index].in_use) {
-                        /* Already bound this boot (e.g. a targeted
-                         * settings_load_subtree from zmk_custom_setting_discard,
-                         * or a repeated settings_load pass): apply the record to
-                         * the LIVE slot rather than re-binding it -
-                         * keyspace_bind_slot_locked resets the descriptor
-                         * (blob.data/_pool_next), which would corrupt the
-                         * pool's member list for a slot that already holds a
-                         * region. */
-                        setting = &keyspace->slots[index].setting;
-                    } else {
-                        setting = keyspace_bind_slot_locked(keyspace, index);
-                    }
-                    break;
-                }
-                k_mutex_unlock(&custom_settings_lock);
-            }
-        }
-    }
-    if (!setting) {
-        return -ENOENT;
     }
 
-    /* Sized to the largest per-setting value so a large-store setting's
-     * persisted payload can be staged on load, not just the fixed carrier -
-     * a keyspace slot's blob additionally carries its user key alongside
-     * the payload, so this is wider than CONFIG_ZMK_CUSTOM_SETTINGS_
-     * LARGE_VALUE_MAX_SIZE alone to fit that too (see
-     * ZMK_CUSTOM_SETTINGS_KEYSPACE_BLOB_SCRATCH_SIZE, which every
-     * registered keyspace's own max_key_len/max_size are bounded against). */
     uint8_t data[ZMK_CUSTOM_SETTINGS_KEYSPACE_BLOB_SCRATCH_SIZE];
-    if (setting->value_type == ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32) {
-        len = sizeof(int32_t);
-    } else if (setting->value_type == ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL) {
-        len = sizeof(bool);
-    }
-
     if (len > sizeof(data)) {
         return -EMSGSIZE;
     }
-
     ssize_t read = read_cb(cb_arg, data, len);
     if (read < 0) {
         return read;
     }
+    if ((size_t)read != len) {
+        return -EIO;
+    }
 
     k_mutex_lock(&custom_settings_lock, K_FOREVER);
-    int ret = value_from_storage(setting, data, read);
+    int ret = -ENOENT;
+    if (setting && !zmk_custom_setting_keyspace_of(setting)) {
+        ret = value_from_storage(setting, data, len);
+    } else if (IS_ENABLED(CONFIG_ZMK_CUSTOM_SETTINGS_KEYSPACE)) {
+        ret = restore_keyspace_record_locked(custom_subsystem_id, next, data, len);
+    }
     k_mutex_unlock(&custom_settings_lock);
     return ret;
 }
