@@ -1177,10 +1177,17 @@ int zmk_custom_setting_record_get(const struct zmk_custom_setting *setting,
 
 struct zmk_custom_setting_keyspace;
 
-/* Reserve only the prefix (including NUL), '#', and enough digits for
- * the largest index. The fallback covers every uint32_t index. */
+/* A prefix can be a pointer expression. Use the configured bound when
+ * the compiler cannot determine its length, never sizeof(pointer).
+ * Include '#' and NUL plus enough digits for the largest slot index. */
 #define ZMK_CUSTOM_SETTING_ORDINAL_SIZE(prefix, count)                                             \
-    (sizeof(prefix) + 1 + ((count) <= 10 ? 1 : (count) <= 100 ? 2 : (count) <= 1000 ? 3 : 10))
+    ((__builtin_constant_p(__builtin_strlen(prefix)) ? __builtin_strlen(prefix) + 1                \
+                                                     : CONFIG_ZMK_CUSTOM_SETTINGS_KEY_MAX_LEN) +   \
+     1 +                                                                                           \
+     ((count) <= 10     ? 1                                                                        \
+      : (count) <= 100  ? 2                                                                        \
+      : (count) <= 1000 ? 3                                                                        \
+                        : 10))
 
 struct zmk_custom_setting_keyspace_slot {
     bool in_use;

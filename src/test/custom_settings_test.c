@@ -1230,6 +1230,8 @@ BUILD_ASSERT(sizeof(test_text_values) == CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SI
 BUILD_ASSERT(sizeof(test_binary_values) ==
              CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE + sizeof(zmk_custom_setting_array_length_t));
 BUILD_ASSERT(sizeof(test_macro_keyspace_ordinals) == 3 * sizeof("macro/#2"));
+BUILD_ASSERT(ZMK_CUSTOM_SETTING_ORDINAL_SIZE((const char *)"long-prefix/", 2) >=
+             sizeof("long-prefix/#1"));
 BUILD_ASSERT(ZMK_CUSTOM_SETTING_ORDINAL_SIZE("n/", 10) == sizeof("n/#9"));
 BUILD_ASSERT(ZMK_CUSTOM_SETTING_ORDINAL_SIZE("n/", 10 + 1) == sizeof("n/#10"));
 BUILD_ASSERT(ZMK_CUSTOM_SETTING_ORDINAL_SIZE("n/", 101) == sizeof("n/#100"));
